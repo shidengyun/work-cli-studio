@@ -33,6 +33,7 @@ import { useScrollToTopOnChange } from "@/lib/use-scroll-to-top-on-change";
 import { THEME } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { isAgentRuntimeBound } from "@/lib/is-agent-runtime-bound";
+import { useT } from "@/lib/i18n";
 
 const AVATAR_SIZE = 36;
 
@@ -65,6 +66,7 @@ function isRowSelected(value: AssigneeValue, row: Row): boolean {
 
 export function AssigneePickerBody({ value, query, onChange }: Props) {
   const wsId = useWorkspaceStore((s) => s.currentWorkspaceId);
+  const { t } = useT("issues");
   const { data: members = [] } = useQuery(memberListOptions(wsId));
   const { data: agents = [] } = useQuery(agentListOptions(wsId));
   const { data: squads = [] } = useQuery(squadListOptions(wsId));
@@ -182,9 +184,9 @@ export function AssigneePickerBody({ value, query, onChange }: Props) {
           ) : (
             <ActorAvatar type="squad" id={item.squad.id} size={AVATAR_SIZE} />
           )}
-          <Text className="flex-1 text-base text-foreground">
+          <Text className="flex-1 min-w-0 text-base text-foreground">
             {item.kind === "unassigned"
-              ? "Unassigned"
+              ? t("picker.unassigned")
               : item.kind === "member"
                 ? item.member.name
                 : item.kind === "agent"
@@ -196,12 +198,22 @@ export function AssigneePickerBody({ value, query, onChange }: Props) {
               pattern used throughout iOS Settings — type tag in lighter font on
               the same row. Members carry no tag (they're the default actor). */}
           {item.kind === "agent" ? (
-            <Text className="text-sm text-muted-foreground">
-              {isAgentRuntimeBound(item.agent) ? "Agent" : "Needs runtime"}
+            <Text
+              className="text-sm text-muted-foreground shrink-0"
+              numberOfLines={1}
+            >
+              {isAgentRuntimeBound(item.agent)
+                ? t("picker.agent")
+                : t("picker.needs_runtime")}
             </Text>
           ) : item.kind === "squad" ? (
-            <Text className="text-sm text-muted-foreground">
-              {needsRuntime ? "Leader needs runtime" : "Squad"}
+            <Text
+              className="text-sm text-muted-foreground shrink-0"
+              numberOfLines={1}
+            >
+              {needsRuntime
+                ? t("picker.leader_needs_runtime")
+                : t("picker.squad")}
             </Text>
           ) : null}
           {isSelected(item) ? (
@@ -212,7 +224,9 @@ export function AssigneePickerBody({ value, query, onChange }: Props) {
       }}
       ListEmptyComponent={
         <View className="px-3 py-8 items-center">
-          <Text className="text-sm text-muted-foreground">No matches.</Text>
+          <Text className="text-sm text-muted-foreground">
+            {t("picker.no_matches")}
+          </Text>
         </View>
       }
     />

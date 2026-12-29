@@ -10,9 +10,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +32,34 @@ import (
 // changes one place.
 const ChecksumManifestName = "checksums.txt"
 
+const defaultReleaseAPIBaseURL = "https://api.github.com"
+
+// MULTICA_RELEASE_API_BASE_URL points at a GitHub Releases API-compatible
+// mirror. MULTICA_RELEASE_DOWNLOAD_BASE_URL points at an artifact mirror
+// serving /<tag>/<asset-name>; when unset, the release-provided URLs win.
+const releaseAPIBaseURLEnv = "MULTICA_RELEASE_API_BASE_URL"
+const releaseDownloadBaseURLEnv = "MULTICA_RELEASE_DOWNLOAD_BASE_URL"
+
 const DefaultUpdateDownloadTimeout = 120 * time.Second
+
+func releaseAPIBaseURL() string {
+	if value := strings.TrimRight(strings.TrimSpace(os.Getenv(releaseAPIBaseURLEnv)), "/"); value != "" {
+		return value
+	}
+	return defaultReleaseAPIBaseURL
+}
+
+func releaseDownloadBaseURL() string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv(releaseDownloadBaseURLEnv)), "/")
+}
+
+func releaseAssetDownloadURL(assetName, targetVersion, fallback string) string {
+	base := releaseDownloadBaseURL()
+	if base == "" {
+		return fallback
+	}
+	return fmt.Sprintf("%s/%s/%s", base, url.PathEscape(normalizeReleaseTag(targetVersion)), url.PathEscape(assetName))
+}
 
 // GitHubRelease is the subset of the GitHub releases API response we need.
 type GitHubRelease struct {
@@ -225,8 +254,8 @@ func verifyAssetSHA256(data []byte, expectedHex, assetName string) error {
 }
 
 func fetchReleaseByTag(tag string) (*GitHubRelease, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/multica-ai/multica/releases/tags/"+tag, nil)
+	client := &http.Client{Timeout: 10 * time.Second, Transport: DefaultTransport()}
+	req, err := http.NewRequest(http.MethodGet, releaseAPIBaseURL()+"/repos/multica-ai/multica/releases/tags/"+url.PathEscape(tag), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +268,7 @@ func fetchReleaseByTag(tag string) (*GitHubRelease, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("release API returned %d", resp.StatusCode)
 	}
 
 	var release GitHubRelease
@@ -251,8 +280,8 @@ func fetchReleaseByTag(tag string) (*GitHubRelease, error) {
 
 // FetchLatestRelease fetches the latest release tag from the multica GitHub repo.
 func FetchLatestRelease() (*GitHubRelease, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/multica-ai/multica/releases/latest", nil)
+	client := &http.Client{Timeout: 10 * time.Second, Transport: DefaultTransport()}
+	req, err := http.NewRequest(http.MethodGet, releaseAPIBaseURL()+"/repos/multica-ai/multica/releases/latest", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +294,7 @@ func FetchLatestRelease() (*GitHubRelease, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("release API returned %d", resp.StatusCode)
 	}
 
 	var release GitHubRelease
@@ -293,22 +322,14 @@ func MatchKnownBrewPrefix(path string) string {
 }
 
 // IsBrewInstall checks whether the running multica binary was installed via Homebrew.
+// The check itself lives in brewInstallForPath (stable_exe.go) so it stays
+// one implementation with the stable-path resolver that depends on it.
 func IsBrewInstall() bool {
 	exePath, err := selfexec.Resolve()
 	if err != nil {
 		return false
 	}
-	resolved, err := filepath.EvalSymlinks(exePath)
-	if err != nil {
-		resolved = exePath
-	}
-
-	brewPrefix := GetBrewPrefix()
-	if brewPrefix != "" && strings.HasPrefix(resolved, brewPrefix) {
-		return true
-	}
-
-	return MatchKnownBrewPrefix(resolved) != ""
+	return brewInstallForPath(exePath)
 }
 
 // GetBrewPrefix returns the Homebrew prefix by running `brew --prefix`, or empty string.
@@ -349,7 +370,7 @@ func updateDownloadTimeoutOrDefault(timeout time.Duration) time.Duration {
 // archive (single-digit MB). The checksum verification path requires buffered
 // bytes so streaming would just push the buffer into the caller anyway.
 func fetchURLBytes(url string, timeout time.Duration) ([]byte, error) {
-	client := &http.Client{Timeout: updateDownloadTimeoutOrDefault(timeout)}
+	client := &http.Client{Timeout: updateDownloadTimeoutOrDefault(timeout), Transport: DefaultTransport()}
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, err
@@ -359,6 +380,24 @@ func fetchURLBytes(url string, timeout time.Duration) ([]byte, error) {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
 	return io.ReadAll(resp.Body)
+}
+
+const updatePermissionDocsURL = "https://multica.ai/docs/troubleshooting#cli-update-fails-with-permission-denied"
+
+// checkUpdateDirWritable reports, before anything is downloaded, that this user
+// cannot replace the binary: the swap creates a file next to it, which a system
+// directory such as /usr/local/bin only allows an administrator to do.
+func checkUpdateDirWritable(dir string) error {
+	probe, err := os.CreateTemp(dir, "multica-update-*")
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("create temp file: %w; the CLI cannot update itself because your user cannot write to %s. To fix this, see %s", err, dir, updatePermissionDocsURL)
+	}
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	probe.Close()
+	os.Remove(probe.Name())
+	return nil
 }
 
 // UpdateViaDownload downloads the latest release binary from GitHub and replaces
@@ -378,6 +417,10 @@ func UpdateViaDownloadWithTimeout(targetVersion string, downloadTimeout time.Dur
 	if err != nil {
 		return "", fmt.Errorf("resolve symlink: %w", err)
 	}
+	dir := filepath.Dir(exePath)
+	if err := checkUpdateDirWritable(dir); err != nil {
+		return "", err
+	}
 
 	tag := normalizeReleaseTag(targetVersion)
 	release, err := fetchReleaseByTag(tag)
@@ -392,14 +435,15 @@ func UpdateViaDownloadWithTimeout(targetVersion string, downloadTimeout time.Dur
 	if err != nil {
 		return "", err
 	}
-	downloadURL := asset.BrowserDownloadURL
+	downloadURL := releaseAssetDownloadURL(asset.Name, tag, asset.BrowserDownloadURL)
 	assetName := asset.Name
 
 	// Pull the checksum manifest first so a release that is half-published
 	// (archives uploaded but checksums.txt not yet) fails before we eat the
 	// archive's bandwidth.
 	timeout := updateDownloadTimeoutOrDefault(downloadTimeout)
-	manifestData, err := fetchURLBytes(manifestAsset.BrowserDownloadURL, timeout)
+	manifestURL := releaseAssetDownloadURL(manifestAsset.Name, tag, manifestAsset.BrowserDownloadURL)
+	manifestData, err := fetchURLBytes(manifestURL, timeout)
 	if err != nil {
 		return "", fmt.Errorf("download checksum manifest: %w", err)
 	}
@@ -443,7 +487,6 @@ func UpdateViaDownloadWithTimeout(targetVersion string, downloadTimeout time.Dur
 	}
 
 	// Atomic replace: write to temp file, then rename over the original.
-	dir := filepath.Dir(exePath)
 	tmpFile, err := os.CreateTemp(dir, "multica-update-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp file: %w", err)

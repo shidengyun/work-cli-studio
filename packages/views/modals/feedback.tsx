@@ -22,12 +22,14 @@ import {
   useCreateFeedback,
   useFeedbackDraftStore,
   FEEDBACK_KINDS,
+  isFeedbackContext,
   type FeedbackKind,
 } from "@multica/core/feedback";
 import { useCurrentWorkspace } from "@multica/core/paths";
 import { useT } from "../i18n";
 import { useShortcut } from "@multica/core/shortcuts";
 import { ShortcutKeycaps } from "../common/shortcut-keycaps";
+import { currentPath, useOptionalNavigation } from "../navigation";
 
 const MAX_MESSAGE_LEN = 10000;
 
@@ -47,11 +49,15 @@ ${incomingInitialMessage}`;
 }
 
 export function FeedbackModal({
+  open = true,
   onClose,
+  onOpenChangeComplete,
   data,
   initialMessage,
 }: {
+  open?: boolean;
   onClose: () => void;
+  onOpenChangeComplete?: (open: boolean) => void;
   data?: Record<string, unknown> | null;
   initialMessage?: string;
 }) {
@@ -59,6 +65,7 @@ export function FeedbackModal({
   const { t } = useT("modals");
   const { t: tEditor } = useT("editor");
   const workspace = useCurrentWorkspace();
+  const navigation = useOptionalNavigation();
   const draft = useFeedbackDraftStore((s) => s.draft);
   const setDraft = useFeedbackDraftStore((s) => s.setDraft);
   const clearDraft = useFeedbackDraftStore((s) => s.clearDraft);
@@ -69,6 +76,7 @@ export function FeedbackModal({
   const kind = typeof data?.kind === "string" && FEEDBACK_KIND_SET.has(data.kind as FeedbackKind)
     ? (data.kind as FeedbackKind)
     : undefined;
+  const context = isFeedbackContext(data?.context) ? data.context : undefined;
   const seededMessage = composeFeedbackInitialMessage(draft.message, incomingInitialMessage);
   const [message, setMessage] = useState(seededMessage);
   const { isDragOver, dropZoneProps } = useFileDropZone({
@@ -107,11 +115,21 @@ export function FeedbackModal({
       return;
     }
     try {
+      const browserUrl =
+        typeof window !== "undefined" &&
+        (window.location.protocol === "http:" ||
+          window.location.protocol === "https:")
+          ? window.location.href
+          : undefined;
+      const currentUrl = navigation
+        ? navigation.getShareableUrl(currentPath(navigation))
+        : browserUrl;
       await mutation.mutateAsync({
         message: latest,
-        url: typeof window !== "undefined" ? window.location.href : undefined,
+        url: currentUrl,
         workspace_id: workspace?.id,
         kind,
+        context,
       });
       clearDraft();
       toast.success(t(($) => $.feedback.toast_sent));
@@ -126,7 +144,11 @@ export function FeedbackModal({
   };
 
   return (
-    <Dialog open onOpenChange={(v) => !v && onClose()}>
+    <Dialog
+      open={open}
+      onOpenChange={(v) => !v && onClose()}
+      onOpenChangeComplete={onOpenChangeComplete}
+    >
       <DialogContent className="sm:max-w-2xl !h-[28rem] p-0 gap-0 flex flex-col overflow-hidden">
         <DialogHeader className="px-5 pt-4 pb-2 shrink-0">
           <DialogTitle>{t(($) => $.feedback.title)}</DialogTitle>
@@ -157,6 +179,8 @@ export function FeedbackModal({
               onUploadingChange={uploadGate.onUploadingChange}
               onSubmit={handleSubmit}
               debounceMs={150}
+              disableMentions
+              disableSkills
               showBubbleMenu={false}
               className="px-3 py-2"
             />
@@ -187,7 +211,6 @@ export function FeedbackModal({
                 shortcut={sendShortcut}
                 decorative
                 className="ml-1"
-                keyClassName="border-background/30 bg-background/15 text-primary-foreground shadow-none"
               />
             ) : null}
           </Button>

@@ -47,11 +47,9 @@ import (
 // The test connects to whatever DATABASE_URL points at (default
 // postgres://multica:multica@localhost:5432/multica?sslmode=disable),
 // matching the harness pattern already used in
-// server/internal/handler/handler_test.go and
-// server/internal/metrics/business_sampler_pgsleep_test.go. If
-// Postgres is unreachable the suite skips cleanly, the same way every
-// other live-Postgres test in the repo skips, so CI without a database
-// sees SKIP rather than failure.
+// server/internal/handler/handler_test.go. If Postgres is unreachable the
+// suite skips cleanly, the same way every other live-Postgres test in the
+// repo skips, so CI without a database sees SKIP rather than failure.
 //
 // Each test isolates itself by creating a unique throwaway schema
 // (migrate_test_<timestamp>_<rand>) and using a unique advisory-lock
@@ -59,8 +57,22 @@ import (
 // schema_migrations table and never blocks behind a real production
 // migration runner sharing the same database. The schema is dropped
 // during cleanup.
+//
+// The same isolation is what lets the other database tests in this package
+// run in parallel. What they still share is the database itself: a CREATE
+// INDEX CONCURRENTLY waits out every older snapshot in it, so one test's
+// build can wait on another test's open transaction — briefly, since none
+// of them holds one for long, and never in a cycle, since a build only
+// waits for snapshots older than its own. Extensions are the one
+// database-wide object they create; createTestExtension serializes that.
+//
+// The four race tests below stay serial. Each fills a pool of one
+// connection per CPU with its sixteen runners, and four of those beside
+// the package's parallel tests would take a many-core machine to the
+// server's connection limit.
 
 const (
+	defaultTestDatabaseURL = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
 	// concurrentRunners is the goroutine count for the race tests. Set
 	// large enough that a missing lock would reliably trip on a multi-
 	// core box with -race, but small enough to keep the suite fast on a
@@ -72,12 +84,16 @@ const (
 	raceTestTimeout = 60 * time.Second
 )
 
+func testDatabaseURL() string {
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		return dbURL
+	}
+	return defaultTestDatabaseURL
+}
+
 func openTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
-	}
+	dbURL := testDatabaseURL()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	pool, err := pgxpool.New(ctx, dbURL)
@@ -325,7 +341,8 @@ func TestRunMigrationsConcurrentAlreadyApplied(t *testing.T) {
 // acquire. The expectation:
 //
 //   - While the side connection holds the lock, zero goroutines have
-//     completed (we observe via a small delay + count-check).
+//     completed (we observe a contender being refused the lock and
+//     asking again).
 //   - The moment the side connection releases the lock, the goroutines
 //     start unblocking and finish in well under the test timeout.
 //
@@ -345,14 +362,11 @@ func TestRunMigrationsAdvisoryLockSerializes(t *testing.T) {
 	// (not pool.Acquire) so the lock holder is not reachable through
 	// the pool the runMigrations goroutines draw from — the lock is
 	// session-scoped and we want the behaviour to be "the next pool
-	// connection that calls pg_advisory_lock blocks", not "the same
-	// connection re-enters". (pg_advisory_lock is reentrant on the same
+	// connection that asks for the lock is refused", not "the same
+	// connection re-enters". (Advisory locks are reentrant on the same
 	// session, so re-acquiring on the same conn would not actually
 	// prove serialization.)
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
-	}
+	dbURL := testDatabaseURL()
 	holder, err := pgx.Connect(ctx, dbURL)
 	if err != nil {
 		t.Fatalf("side connect: %v", err)
@@ -362,31 +376,25 @@ func TestRunMigrationsAdvisoryLockSerializes(t *testing.T) {
 		t.Fatalf("side acquire lock: %v", err)
 	}
 
+	pool := openSessionTestPool(t, f.schema, nil)
 	var done int64
 	var startedAt = time.Now()
 	g, gctx := errgroup.WithContext(ctx)
 	for i := 0; i < concurrentRunners; i++ {
 		g.Go(func() error {
-			err := runMigrations(gctx, f.pool, f.opts())
+			err := runMigrations(gctx, pool, f.opts())
 			atomic.AddInt64(&done, 1)
 			return err
 		})
 	}
 
-	// Watchdog: while the side holder still has the lock, no
-	// runMigrations goroutine should have completed. We sample for a
-	// generous window (1 s) — much longer than the trivial migration
-	// set takes to apply on the unlocked path — to give a regressed
-	// implementation room to incorrectly succeed.
-	const observeWindow = 1 * time.Second
-	const observeStep = 50 * time.Millisecond
-	deadline := time.Now().Add(observeWindow)
-	for time.Now().Before(deadline) {
-		if n := atomic.LoadInt64(&done); n != 0 {
-			t.Fatalf("advisory lock did not block: %d/%d goroutines finished while side connection held the lock for %s",
-				n, concurrentRunners, time.Since(startedAt))
-		}
-		time.Sleep(observeStep)
+	// Wait until PostgreSQL shows a contender queued on the held lock. This
+	// proves serialization directly without making the passing path pay a fixed
+	// observation delay.
+	waitForQueuedRunner(t, f.pool, f.schema)
+	if n := atomic.LoadInt64(&done); n != 0 {
+		t.Fatalf("advisory lock did not block: %d/%d goroutines finished while side connection held the lock for %s",
+			n, concurrentRunners, time.Since(startedAt))
 	}
 
 	// Release the side lock and wait for all goroutines to finish.
@@ -412,16 +420,13 @@ func TestRunMigrationsAdvisoryLockSerializes(t *testing.T) {
 // this test will deadlock or produce SQL races. Pool size strictly
 // less than runners is the interesting configuration.
 func TestRunMigrationsConcurrentMixedPoolStress(t *testing.T) {
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://multica:multica@localhost:5432/multica?sslmode=disable"
-	}
+	dbURL := testDatabaseURL()
 	cfg, err := pgxpool.ParseConfig(dbURL)
 	if err != nil {
 		t.Skipf("parse DATABASE_URL: %v", err)
 	}
 	// Small pool: half the runner count, minimum 2. This forces
-	// runners to wait on pgxpool.Acquire AND on pg_advisory_lock,
+	// runners to wait on pgxpool.Acquire AND on the advisory lock,
 	// exercising the same connection lifecycle a real multi-replica
 	// startup would.
 	cfg.MaxConns = int32(concurrentRunners / 2)
@@ -485,6 +490,7 @@ func equalStrings(a, b []string) bool {
 // The check runs ahead of any pool/conn use, so passing nil is safe
 // and lets this case execute without a live Postgres.
 func TestRunMigrationsRejectsInvalidDirection(t *testing.T) {
+	t.Parallel()
 	bad := []string{"", "UP", "DOWN", "rollback", "x", " up "}
 	for _, dir := range bad {
 		err := runMigrations(context.Background(), nil, runOptions{Direction: dir})

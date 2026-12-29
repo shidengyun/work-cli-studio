@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
 // createPrivateAgentOwnedBy inserts a private agent owned by ownerID and
@@ -29,7 +31,7 @@ func createPrivateAgentOwnedBy(t *testing.T, name, ownerID string) string {
 	`, testWorkspaceID, name, handlerTestRuntimeID(t), ownerID).Scan(&agentID); err != nil {
 		t.Fatalf("create private agent %q: %v", name, err)
 	}
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent WHERE id = $1`, agentID) })
+	t.Cleanup(func() { testPool.Exec(context.Background(), testutil.DeleteAgentByID, agentID) })
 	return agentID
 }
 
@@ -69,7 +71,7 @@ func TestAgentCreateOriginator_E2E_CreateAssignSquad_PrivateWorkerTriggered(t *t
 	`, testWorkspaceID, leaderID, testUserID).Scan(&squadID); err != nil {
 		t.Fatalf("create squad: %v", err)
 	}
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM squad WHERE id = $1`, squadID) })
+	t.Cleanup(func() { testPool.Exec(context.Background(), testutil.DeleteSquadByID, squadID) })
 
 	// Creator agent A, running a task on behalf of the human H. resolveActor
 	// validates the (A, task) pair; the handler then trusts X-Task-ID as A's
@@ -83,7 +85,9 @@ func TestAgentCreateOriginator_E2E_CreateAssignSquad_PrivateWorkerTriggered(t *t
 	`, creatorAID, ownerH).Scan(&creatorTaskID); err != nil {
 		t.Fatalf("create A's acting task: %v", err)
 	}
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, creatorTaskID) })
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, creatorTaskID)
+	})
 
 	// Step 1: agent A creates an issue through the ordinary create path and
 	// assigns it to the private-leader squad in the same call.
@@ -104,9 +108,9 @@ func TestAgentCreateOriginator_E2E_CreateAssignSquad_PrivateWorkerTriggered(t *t
 		t.Fatalf("decode issue: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE issue_id = $1`, created.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTasksWhere(`issue_id = $1`), created.ID)
 		testPool.Exec(context.Background(), `DELETE FROM comment WHERE issue_id = $1`, created.ID)
-		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, created.ID)
+		testPool.Exec(context.Background(), testutil.DeleteIssueByID, created.ID)
 	})
 
 	// The create must have stamped the issue back to A's acting task.
@@ -172,7 +176,7 @@ func TestAgentCreateOriginator_E2E_CreateAssignSquad_PrivateWorkerTriggered(t *t
 // routes through the handler enqueueSquadLeaderTask gate. Pre-fix the gate saw
 // an empty originator for an agent actor and denied the private leader, so no
 // leader task was enqueued even though the HTTP assign returned 200. With the
-// agent_create stamp feeding the shared OriginatorForIssueTask, the gate now
+// agent_create stamp feeding the shared issue attribution, the gate now
 // resolves H and enqueues the leader task carrying H.
 func TestAgentCreateOriginator_E2E_UpdateAssignSquad_HandlerGateAdmitsPrivateLeader(t *testing.T) {
 	if testHandler == nil || testPool == nil {
@@ -192,7 +196,7 @@ func TestAgentCreateOriginator_E2E_UpdateAssignSquad_HandlerGateAdmitsPrivateLea
 	`, testWorkspaceID, leaderID, testUserID).Scan(&squadID); err != nil {
 		t.Fatalf("create squad: %v", err)
 	}
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM squad WHERE id = $1`, squadID) })
+	t.Cleanup(func() { testPool.Exec(context.Background(), testutil.DeleteSquadByID, squadID) })
 
 	creatorAID := createHandlerTestAgent(t, "mul4305-e2e-update-creator", nil)
 	var creatorTaskID string
@@ -203,7 +207,9 @@ func TestAgentCreateOriginator_E2E_UpdateAssignSquad_HandlerGateAdmitsPrivateLea
 	`, creatorAID, ownerH).Scan(&creatorTaskID); err != nil {
 		t.Fatalf("create A's acting task: %v", err)
 	}
-	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, creatorTaskID) })
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, creatorTaskID)
+	})
 
 	// Agent A creates an unassigned issue via the ordinary path.
 	w := httptest.NewRecorder()
@@ -221,9 +227,9 @@ func TestAgentCreateOriginator_E2E_UpdateAssignSquad_HandlerGateAdmitsPrivateLea
 		t.Fatalf("decode issue: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE issue_id = $1`, created.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTasksWhere(`issue_id = $1`), created.ID)
 		testPool.Exec(context.Background(), `DELETE FROM comment WHERE issue_id = $1`, created.ID)
-		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, created.ID)
+		testPool.Exec(context.Background(), testutil.DeleteIssueByID, created.ID)
 	})
 
 	// Agent A assigns the issue to the private-leader squad via UpdateIssue.

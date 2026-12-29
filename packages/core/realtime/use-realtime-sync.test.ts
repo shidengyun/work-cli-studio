@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setApiInstance } from "../api";
 import type { ApiClient } from "../api/client";
 import { chatKeys } from "../chat/queries";
+import { useV1LayoutOverrideStore } from "../navigation/v1-layout-override";
 import { inboxKeys } from "../inbox/queries";
 import { issueKeys } from "../issues/queries";
 import { notificationPreferenceKeys } from "../notification-preferences/queries";
@@ -14,6 +15,7 @@ import { workspaceKeys } from "../workspace/queries";
 import type {
   ChatDonePayload,
   ChatMessage,
+  ChatMessageEventPayload,
   ChatPendingTask,
   ChatMessagesPage,
   ChatSession,
@@ -23,6 +25,7 @@ import type {
 import {
   applyChatCancelFinalizedToCache,
   applyChatDoneToCache,
+  applyChatMessageToCache,
   applyChatQuickActionsToCache,
   applyChatSessionUpdatedToCache,
   applyWorkspaceUpdatedToCache,
@@ -129,6 +132,12 @@ describe("applyChatDoneToCache", () => {
     );
   });
 
+  // A replay merges instead of appending (MUL-5711): the cached row keeps every
+  // field it already has, and only fields it is MISSING are filled from the
+  // payload — here `message_kind`, which this hand-built row predates. That
+  // fill direction is what lets a send response and its chat:message echo
+  // converge in either arrival order without the echo dropping the response's
+  // attachments.
   it("does not duplicate a replayed chat done event", () => {
     const qc = createQueryClient();
     const assistant: ChatMessage = {
@@ -147,12 +156,35 @@ describe("applyChatDoneToCache", () => {
     });
 
     applyChatDoneToCache(qc, donePayload());
+    applyChatDoneToCache(qc, donePayload());
 
     expect(qc.getQueryData<ChatMessage[]>(messagesKey)).toEqual([
       userMessage(),
-      assistant,
+      { ...assistant, message_kind: "message" },
     ]);
     expect(qc.getQueryData<ChatPendingTask>(pendingKey)).toEqual({});
+  });
+
+  // The cached row wins on every field it defines, so a later, thinner write
+  // for the same id cannot downgrade it.
+  it("does not let a replay overwrite fields the cached row already has", () => {
+    const qc = createQueryClient();
+    const assistant: ChatMessage = {
+      id: "msg-assistant",
+      chat_session_id: sessionId,
+      role: "assistant",
+      content: "done",
+      task_id: taskId,
+      created_at: "2026-05-13T05:00:02Z",
+      elapsed_ms: 1234,
+      message_kind: "message",
+      attachments: [],
+    };
+    qc.setQueryData<ChatMessage[]>(messagesKey, [assistant]);
+
+    applyChatDoneToCache(qc, donePayload({ content: "", elapsed_ms: 9999 }));
+
+    expect(qc.getQueryData<ChatMessage[]>(messagesKey)?.[0]).toBe(assistant);
   });
 
   it("falls back to invalidation-only when older servers omit message fields", () => {
@@ -225,6 +257,7 @@ describe("applyChatSessionUpdatedToCache", () => {
     });
 
     const row = qc.getQueryData<ChatSession[]>(chatKeys.sessions(WS_ID))![0]!;
+    expect(row.updated_at).toBe("2026-07-10T01:00:00Z");
     expect(row.status).toBe("archived");
     expect(row.unread_count).toBe(0);
     expect(row.has_unread).toBe(false);
@@ -250,6 +283,22 @@ describe("applyChatSessionUpdatedToCache", () => {
     expect(row.status).toBe("active");
     expect(row.unread_count).toBe(0);
     expect(row.has_unread).toBe(false);
+  });
+
+  it("keeps the session timestamp when the first title arrives with an empty timestamp", () => {
+    const qc = createQueryClient();
+    const session = makeSession();
+    qc.setQueryData<ChatSession[]>(chatKeys.sessions(WS_ID), [session]);
+
+    applyChatSessionUpdatedToCache(qc, WS_ID, {
+      chat_session_id: session.id,
+      title: "hello",
+      updated_at: "",
+    });
+
+    const row = qc.getQueryData<ChatSession[]>(chatKeys.sessions(WS_ID))![0]!;
+    expect(row.title).toBe("hello");
+    expect(row.updated_at).toBe(session.updated_at);
   });
 
   // A plain rename carries neither status nor pinned; it must not touch unread
@@ -802,9 +851,9 @@ describe("handleInboxNew", () => {
     // The workspace prefix, which covers both the main list and the archived
     // one: a new notification on an archived issue revives it into the main
     // inbox, so the archived list has to drop it in the same pass (MUL-3736).
-    expect(invalidate).toHaveBeenCalledWith({
-      queryKey: inboxKeys.all("ws-a"),
-    });
+    expect(invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: inboxKeys.all("ws-a") }),
+    );
     expect(showNotification).toHaveBeenCalledWith(
       expect.objectContaining({ slug: "workspace-a" }),
     );
@@ -821,6 +870,57 @@ describe("handleInboxNew", () => {
     await handleInboxNew(qc, inboxItem());
 
     expect(showNotification).not.toHaveBeenCalled();
+  });
+
+  it("skips the banner for a move to in_progress but still refreshes the inbox", async () => {
+    const qc = createQueryClient();
+    qc.setQueryData<Workspace[]>(workspaceKeys.list(), [workspace()]);
+    qc.setQueryData(notificationPreferenceKeys.all("ws-a"), {
+      preferences: { system_notifications: "all" },
+    });
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    const showNotification = stubDesktopAPI();
+
+    await handleInboxNew(
+      qc,
+      inboxItem({ type: "status_changed", details: { from: "todo", to: "in_progress" } }),
+    );
+    expect(showNotification).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({ queryKey: inboxKeys.all("ws-a") }),
+      ),
+    );
+
+    await handleInboxNew(
+      qc,
+      inboxItem({ type: "status_changed", details: { from: "in_progress", to: "in_review" } }),
+    );
+    expect(showNotification).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the banner for a report whose request still waits, but only where the Inbox lists waits", async () => {
+    const waiting = inboxItem({ type: "new_comment", details: { squad_result: "true", request_waiting: "true" } });
+    const shown = async (flags: Record<string, boolean>, item: InboxItem) => {
+      const qc = createQueryClient();
+      qc.setQueryData<Workspace[]>(workspaceKeys.list(), [workspace({ feature_flags: flags })]);
+      qc.setQueryData(notificationPreferenceKeys.all("ws-a"), {
+        preferences: { system_notifications: "all" },
+      });
+      const showNotification = stubDesktopAPI();
+      await handleInboxNew(qc, item);
+      return showNotification.mock.calls.length;
+    };
+
+    expect(await shown({ multica_v1: true }, waiting)).toBe(0);
+    expect(await shown({ multica_v1: true }, inboxItem({ type: "new_comment", details: { squad_result: "true" } }))).toBe(1);
+    expect(await shown({ multica_v1: false }, waiting)).toBe(1);
+    // Standalone new_project keeps classic Inbox (no Waiting tab), so banners still show.
+    expect(await shown({ new_project: true, multica_v1: false }, waiting)).toBe(1);
+    // Someone who went back to the classic layout has no Waiting tab either.
+    useV1LayoutOverrideStore.getState().setPreferClassic("member-1", true);
+    expect(await shown({ multica_v1: true }, waiting)).toBe(1);
+    useV1LayoutOverrideStore.getState().setPreferClassic("member-1", false);
   });
 
   // The tests below exercise the COLD-cache mute path (source preference not
@@ -1061,9 +1161,16 @@ describe("chat quick-actions supplement flow", () => {
       task_id: taskId,
       created_at: "2026-05-13T05:00:02Z",
     };
+    const actions = [{ label: "Next", prompt: "Do the next thing", primary: true }];
     // Settled post-chat:done state: assistant present, no actions yet.
     const staleRows = [userMessage(), assistant];
     qc.setQueryData<ChatMessage[]>(messagesKey, staleRows);
+
+    // Server truth, which the broadcast lags: the actions are persisted BEFORE
+    // chat:quick_actions is published (SupplementChatQuickActions), so a request
+    // issued after the event reads them back while the in-flight one predates
+    // them.
+    let serverRows = staleRows;
 
     // An active observer (a mounted chat screen) whose refetch we hold open, so
     // it is genuinely in flight when the supplement lands.
@@ -1071,9 +1178,11 @@ describe("chat quick-actions supplement flow", () => {
     const observer = new QueryObserver<ChatMessage[]>(qc, {
       queryKey: messagesKey,
       queryFn: () =>
-        new Promise<ChatMessage[]>((resolve) => {
-          releaseRefetch = resolve;
-        }),
+        releaseRefetch
+          ? Promise.resolve(serverRows)
+          : new Promise<ChatMessage[]>((resolve) => {
+              releaseRefetch = resolve;
+            }),
       staleTime: Infinity,
       gcTime: Infinity,
       retry: false,
@@ -1087,7 +1196,7 @@ describe("chat quick-actions supplement flow", () => {
       expect(typeof releaseRefetch).toBe("function");
     });
 
-    const actions = [{ label: "Next", prompt: "Do the next thing", primary: true }];
+    serverRows = [userMessage(), { ...assistant, quick_actions: actions }];
     await applyChatQuickActionsToCache(qc, {
       chat_session_id: sessionId,
       task_id: taskId,
@@ -1105,5 +1214,163 @@ describe("chat quick-actions supplement flow", () => {
       actions,
     );
     unsub();
+  });
+
+  // Regression (MUL-5711): cancelQueries defaults to revert:true, so the cancel
+  // above ALSO rolls the cache back to the pre-fetch snapshot. Rows that only
+  // the cancelled response carried — a peer's user message, anything that landed
+  // while this surface was unmounted — must come back, which is what the
+  // re-invalidate after the patch is for. Without it the hole is permanent: both
+  // caches are staleTime: Infinity and nothing else re-fetches.
+  it("re-syncs after the cancel so rows only the cancelled refetch carried are not lost", async () => {
+    const qc = createQueryClient();
+    const assistant: ChatMessage = {
+      id: "msg-assistant",
+      chat_session_id: sessionId,
+      role: "assistant",
+      content: "done",
+      task_id: taskId,
+      created_at: "2026-05-13T05:00:02Z",
+    };
+    // This client never wrote the peer's prompt locally — only the in-flight
+    // refetch carries it.
+    const peerPrompt: ChatMessage = {
+      id: "msg-peer",
+      chat_session_id: sessionId,
+      role: "user",
+      content: "sent from another window",
+      task_id: taskId,
+      created_at: "2026-05-13T05:00:01Z",
+    };
+    const actions = [{ label: "Next", prompt: "Do the next thing", primary: true }];
+    qc.setQueryData<ChatMessage[]>(messagesKey, [assistant]);
+
+    let serverRows: ChatMessage[] = [peerPrompt, assistant];
+    let releaseRefetch: ((rows: ChatMessage[]) => void) | undefined;
+    const observer = new QueryObserver<ChatMessage[]>(qc, {
+      queryKey: messagesKey,
+      queryFn: () =>
+        releaseRefetch
+          ? Promise.resolve(serverRows)
+          : new Promise<ChatMessage[]>((resolve) => {
+              releaseRefetch = resolve;
+            }),
+      staleTime: Infinity,
+      gcTime: Infinity,
+      retry: false,
+    });
+    const unsub = observer.subscribe(() => {});
+
+    void qc.invalidateQueries({ queryKey: messagesKey });
+    await vi.waitFor(() => {
+      expect(qc.getQueryState(messagesKey)?.fetchStatus).toBe("fetching");
+      expect(typeof releaseRefetch).toBe("function");
+    });
+
+    serverRows = [peerPrompt, { ...assistant, quick_actions: actions }];
+    await applyChatQuickActionsToCache(qc, {
+      chat_session_id: sessionId,
+      task_id: taskId,
+      message_id: "msg-assistant",
+      quick_actions: actions,
+    });
+    releaseRefetch?.([peerPrompt, assistant]);
+
+    await vi.waitFor(() => {
+      const rows = qc.getQueryData<ChatMessage[]>(messagesKey);
+      expect(rows?.map((m) => m.id)).toEqual(["msg-peer", "msg-assistant"]);
+      expect(rows?.at(-1)?.quick_actions).toEqual(actions);
+    });
+    unsub();
+  });
+});
+
+describe("applyChatMessageToCache", () => {
+  function messagePayload(
+    overrides: Partial<ChatMessageEventPayload> = {},
+  ): ChatMessageEventPayload {
+    return {
+      chat_session_id: sessionId,
+      message_id: "msg-user-2",
+      role: "user",
+      content: "second prompt",
+      task_id: taskId,
+      created_at: "2026-05-13T05:00:05Z",
+      ...overrides,
+    };
+  }
+
+  it("writes the user message into both caches without waiting for a refetch", () => {
+    const qc = createQueryClient();
+    qc.setQueryData<ChatMessage[]>(messagesKey, [userMessage()]);
+    qc.setQueryData<InfiniteData<ChatMessagesPage>>(chatKeys.messagesPage(sessionId), {
+      pages: [{ messages: [userMessage()], limit: 50, has_more: false, next_cursor: null }],
+      pageParams: [null],
+    });
+
+    applyChatMessageToCache(qc, messagePayload());
+
+    const flat = qc.getQueryData<ChatMessage[]>(messagesKey);
+    expect(flat?.map((m) => m.id)).toEqual(["msg-user", "msg-user-2"]);
+    expect(flat?.at(-1)).toMatchObject({
+      role: "user",
+      content: "second prompt",
+      task_id: taskId,
+      created_at: "2026-05-13T05:00:05Z",
+    });
+    const pages = qc.getQueryData<InfiniteData<ChatMessagesPage>>(
+      chatKeys.messagesPage(sessionId),
+    );
+    expect(pages?.pages[0]?.messages.map((m) => m.id)).toEqual(["msg-user", "msg-user-2"]);
+  });
+
+  it("is idempotent against the sender's own write and reconnect replay", () => {
+    const qc = createQueryClient();
+    // The sender's row is richer than the event: it carries the draft
+    // attachments, which this payload has no field for.
+    const alreadySent: ChatMessage = {
+      id: "msg-user-2",
+      chat_session_id: sessionId,
+      role: "user",
+      content: "second prompt",
+      task_id: taskId,
+      created_at: "2026-05-13T05:00:05Z",
+      attachments: [],
+    };
+    qc.setQueryData<ChatMessage[]>(messagesKey, [alreadySent]);
+
+    applyChatMessageToCache(qc, messagePayload());
+    applyChatMessageToCache(qc, messagePayload());
+
+    const rows = qc.getQueryData<ChatMessage[]>(messagesKey);
+    expect(rows).toHaveLength(1);
+    expect(rows?.[0]).toBe(alreadySent);
+  });
+
+  it("keeps the quote of a message written from another client", () => {
+    const qc = createQueryClient();
+    qc.setQueryData<ChatMessage[]>(messagesKey, [userMessage()]);
+    const quoted_message = { id: "msg-user", role: "user" as const, content: "first prompt" };
+    applyChatMessageToCache(qc, messagePayload({ quoted_message }));
+    expect(qc.getQueryData<ChatMessage[]>(messagesKey)?.at(-1)?.quoted_message).toEqual(quoted_message);
+  });
+
+  it("leaves assistant turns to chat:done, which carries the richer row", () => {
+    const qc = createQueryClient();
+    qc.setQueryData<ChatMessage[]>(messagesKey, [userMessage()]);
+
+    applyChatMessageToCache(
+      qc,
+      messagePayload({ message_id: "msg-assistant", role: "assistant", content: "done" }),
+    );
+
+    expect(qc.getQueryData<ChatMessage[]>(messagesKey)).toHaveLength(1);
+  });
+
+  it("does not seed an unfetched cache — the first fetch owns it", () => {
+    const qc = createQueryClient();
+    applyChatMessageToCache(qc, messagePayload());
+    expect(qc.getQueryData<ChatMessage[]>(messagesKey)).toBeUndefined();
+    expect(qc.getQueryData(chatKeys.messagesPage(sessionId))).toBeUndefined();
   });
 });

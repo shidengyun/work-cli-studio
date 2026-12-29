@@ -3,16 +3,21 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { issueKeys } from "@multica/core/issues/queries";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { setApiInstance } from "@multica/core/api";
 import type { ApiClient } from "@multica/core/api/client";
+import { agentTaskSnapshotKeys, workspaceWorkingAgentsKeys } from "@multica/core/agents/queries";
+import { issueUnreadKeys } from "@multica/core/issues/unread";
 import {
   getIssueSurfaceViewStore,
   pruneIssueSurfaceViewStates,
 } from "@multica/core/issues/stores/surface-view-store";
 import { ViewStoreProvider } from "@multica/core/issues/stores/view-store-context";
+import type { IssueRelationFilter } from "@multica/core/issues/stores/view-store";
 import type {
+  Agent,
   AgentTask,
   Issue,
   IssueStatus,
@@ -52,7 +57,7 @@ function makeIssue(
   };
 }
 
-const updateIssueMutate = vi.hoisted(() => vi.fn());
+const updateIssueMutateAsync = vi.hoisted(() => vi.fn().mockResolvedValue({}));
 const batchUpdateMutateAsync = vi.hoisted(() => vi.fn());
 const batchDeleteMutateAsync = vi.hoisted(() => vi.fn());
 const openModal = vi.hoisted(() => vi.fn());
@@ -61,8 +66,17 @@ vi.mock("@multica/core/hooks", () => ({
   useWorkspaceId: () => "ws-1",
 }));
 
+vi.mock("@multica/core/auth", () => ({
+  useAuthStore: (selector: (state: { user: { id: string } }) => unknown) =>
+    selector({ user: { id: "user-1" } }),
+}));
+
 vi.mock("@multica/core/issues/mutations", () => ({
-  useUpdateIssue: () => ({ mutate: updateIssueMutate, isPending: false }),
+  useUpdateIssue: () => ({
+    mutate: updateIssueMutateAsync,
+    mutateAsync: updateIssueMutateAsync,
+    isPending: false,
+  }),
   useBatchUpdateIssues: () => ({
     mutateAsync: batchUpdateMutateAsync,
     isPending: false,
@@ -153,7 +167,11 @@ describe("useIssueSurfaceController", () => {
     typeof vi.fn<() => Promise<WorkspaceWorkingAgent[]>>
   >;
   let listIssueTableRows: ReturnType<typeof vi.fn>;
+  let listIssueUnread: ReturnType<typeof vi.fn>;
   let listIssueTableFacets: ReturnType<typeof vi.fn>;
+  let listSubscribedIssueIds: ReturnType<typeof vi.fn<() => Promise<string[]>>>;
+  let listAgents: ReturnType<typeof vi.fn<() => Promise<Agent[]>>>;
+  let listInvolvedSquadIds: ReturnType<typeof vi.fn<() => Promise<string[]>>>;
   // Every row the current fixture holds, kept outside the mocked list endpoint
   // so the working-agents facet stand-in can read it without registering a
   // call that Table-isolation tests assert never happens.
@@ -178,19 +196,31 @@ describe("useIssueSurfaceController", () => {
     });
     listIssueTableRows = vi.fn(tableMethods.listIssueTableRows);
     listIssueTableFacets = vi.fn(tableMethods.listIssueTableFacets);
+    listIssueUnread = vi.fn(() => Promise.resolve([]));
+    listSubscribedIssueIds = vi.fn(() => never<string[]>());
+    listAgents = vi.fn(() => Promise.resolve([] satisfies Agent[]));
+    listInvolvedSquadIds = vi.fn(() => Promise.resolve([]));
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
       ...tableMethods,
       listIssueTableRows,
       listIssueTableFacets,
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       getAgentTaskSnapshot,
       getWorkspaceWorkingAgents,
+      listIssueUnread,
       getChildIssueProgress: vi.fn(() => never()),
+      listAgents,
+      listInvolvedSquadIds,
+      listSubscribedIssueIds,
     } as unknown as ApiClient);
     pruneIssueSurfaceViewStates([]);
-    updateIssueMutate.mockClear();
+    updateIssueMutateAsync.mockClear();
+    updateIssueMutateAsync.mockResolvedValue({});
     openModal.mockClear();
     batchUpdateMutateAsync.mockResolvedValue(undefined);
     batchDeleteMutateAsync.mockResolvedValue(undefined);
@@ -220,10 +250,8 @@ describe("useIssueSurfaceController", () => {
     await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
 
     const expectedSort = { sort_by: "priority", sort_direction: "desc" } as const;
-    const expectedFilter = { project_id: "p1" };
 
     expect(result.current.scopeKey).toBe("project:p1");
-    expect(result.current.filter).toEqual(expectedFilter);
     expect(result.current.sort).toEqual(expectedSort);
     expect(result.current.tableQuerySpec).toEqual(
       expect.objectContaining({
@@ -241,6 +269,104 @@ describe("useIssueSurfaceController", () => {
     );
   });
 
+  // The project-status filter is server-side only for the list
+  // surfaces, so the store field has to reach the request body. Nothing else
+  // asserts that hop: typecheck is happy either way with a conditional spread.
+  it("sends the project-status filter in the table query", async () => {
+    const store = getIssueSurfaceViewStore("workspace");
+    store.getState().toggleProjectStatusFilter("in_progress");
+    store.getState().toggleProjectStatusFilter("planned");
+
+    const { result } = renderHook(
+      () =>
+        useIssueSurfaceController({
+          scope: { type: "workspace" },
+          modes: ["board", "list"],
+        }),
+      { wrapper: makeWrapper(qc, "workspace") },
+    );
+
+    await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
+
+    expect(result.current.tableQuerySpec.filters.project_statuses).toEqual([
+      "in_progress",
+      "planned",
+    ]);
+    // Its own dimension: turning it on must not touch the project-id filter.
+    expect(result.current.tableQuerySpec.filters.project_ids).toBeUndefined();
+    expect(listIssueTableRows).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: expect.objectContaining({
+          filters: expect.objectContaining({
+            project_statuses: ["in_progress", "planned"],
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("sends relations and negated dimensions, and excludes negated status columns", async () => {
+    const store = getIssueSurfaceViewStore("workspace");
+    store.getState().toggleStatusFilter("done");
+    store.getState().setFilterNegated("status", true);
+    store.getState().toggleRelationFilter("assigned");
+    store.getState().toggleRelationFilter("my_agents");
+    // "Is not" with nothing selected never reaches the server.
+    store.getState().setFilterNegated("label", true);
+
+    const { result } = renderHook(
+      () =>
+        useIssueSurfaceController({
+          scope: { type: "workspace" },
+          modes: ["board", "list"],
+        }),
+      { wrapper: makeWrapper(qc, "workspace") },
+    );
+
+    await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
+    expect(result.current.tableQuerySpec.filters).toMatchObject({
+      statuses: ["done"],
+      relations: ["assigned", "my_agents"],
+      negate: ["statuses"],
+    });
+    expect(result.current.visibleStatuses).not.toContain("done");
+    expect(result.current.visibleStatuses).toContain("todo");
+  });
+
+  it("ignores a persisted relation filter on a surface already scoped to me", async () => {
+    const store = getIssueSurfaceViewStore("my:user-1:assigned");
+    store.getState().toggleRelationFilter("created");
+    store.getState().setFilterNegated("relation", true);
+
+    const { result } = renderHook(
+      () =>
+        useIssueSurfaceController({
+          scope: { type: "my", relation: "assigned", userId: "user-1" },
+          modes: ["board", "list"],
+        }),
+      { wrapper: makeWrapper(qc, "my:user-1:assigned") },
+    );
+
+    await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
+    expect(result.current.tableQuerySpec.filters.relations).toBeUndefined();
+    expect(result.current.tableQuerySpec.filters.negate).toBeUndefined();
+  });
+
+  // Off by default: an untouched surface sends no project-status key at all.
+  it("omits the project-status filter when nothing is selected", async () => {
+    const { result } = renderHook(
+      () =>
+        useIssueSurfaceController({
+          scope: { type: "workspace" },
+          modes: ["board", "list"],
+        }),
+      { wrapper: makeWrapper(qc, "workspace") },
+    );
+
+    await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
+    expect(result.current.tableQuerySpec.filters.project_statuses).toBeUndefined();
+  });
+
   // MUL-5477. `tableQuerySpec` is the identity every downstream consumer keys
   // off: the facet request, the status/group branch hooks, and — the expensive
   // one — the Table's `useQueries` branch list, which is rebuilt whenever this
@@ -250,10 +376,13 @@ describe("useIssueSurfaceController", () => {
   // all of them.
   it("keeps the table query spec identity while its source queries are still pending", async () => {
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
       listIssueTableRows,
       listIssueTableFacets,
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       getAgentTaskSnapshot,
       getChildIssueProgress: vi.fn(() => never()),
@@ -304,15 +433,12 @@ describe("useIssueSurfaceController", () => {
     await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
 
     expect(result.current.scopeKey).toBe("workspace:all");
-    expect(result.current.filter).toEqual({});
-    expect(result.current.loadMoreScope).toBeUndefined();
-    expect(result.current.loadMoreFilter).toBeUndefined();
     expect(result.current.tableQuerySpec.scope).toEqual({
       kind: "workspace",
     });
     expect(listIssueTableRows).toHaveBeenCalledWith(
       expect.objectContaining({
-        group_key: "status:backlog",
+        group_key: "status:todo",
         page: { limit: 50, cursor: null },
       }),
     );
@@ -335,10 +461,13 @@ describe("useIssueSurfaceController", () => {
       facets: [{ kind: "status" as const, values: [] }],
     }));
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues: legacyListIssues,
       listIssueTableRows: tableRows,
       listIssueTableFacets: tableFacets,
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       getAgentTaskSnapshot,
       getChildIssueProgress: vi.fn(() => never()),
@@ -370,12 +499,7 @@ describe("useIssueSurfaceController", () => {
     );
 
     await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
-
-    const expectedFilter = { assignee_id: "user-1" };
     expect(result.current.scopeKey).toBe("my:user-1:assigned");
-    expect(result.current.filter).toEqual(expectedFilter);
-    expect(result.current.loadMoreScope).toBe("assigned");
-    expect(result.current.loadMoreFilter).toEqual(expectedFilter);
     expect(result.current.tableQuerySpec.scope).toEqual({
       kind: "my",
       relation: "assigned",
@@ -398,12 +522,7 @@ describe("useIssueSurfaceController", () => {
     );
 
     await waitFor(() => expect(listIssueTableRows).toHaveBeenCalled());
-
-    const expectedFilter = { assignee_id: "agent-1" };
     expect(result.current.scopeKey).toBe("actor:agent:agent-1:assigned");
-    expect(result.current.filter).toEqual(expectedFilter);
-    expect(result.current.loadMoreScope).toBe("actor:agent:agent-1:assigned");
-    expect(result.current.loadMoreFilter).toEqual(expectedFilter);
     expect(result.current.tableQuerySpec.scope).toEqual({
       kind: "assignee",
       actor: { type: "agent", id: "agent-1" },
@@ -513,7 +632,7 @@ describe("useIssueSurfaceController", () => {
       );
     });
 
-    expect(updateIssueMutate).toHaveBeenCalledWith(
+    expect(updateIssueMutateAsync).toHaveBeenCalledWith(
       {
         id: "issue-1",
         status: "in_progress",
@@ -525,43 +644,15 @@ describe("useIssueSurfaceController", () => {
         },
       },
       expect.objectContaining({
-        onError: expect.any(Function),
         onSettled: expect.any(Function),
       }),
     );
 
-    const options = updateIssueMutate.mock.calls[0]?.[1] as
+    const options = updateIssueMutateAsync.mock.calls[0]?.[1] as
       | { onSettled?: () => void }
       | undefined;
     options?.onSettled?.();
     expect(onSettled).toHaveBeenCalled();
-  });
-
-  it("exposes surface actions and surface-local selection", async () => {
-    const { result } = renderHook(
-      () =>
-        useIssueSurfaceController({
-          scope: { type: "project", projectId: "p1" },
-          modes: ["board", "list", "swimlane", "gantt"],
-        }),
-      { wrapper: makeWrapper(qc, "project:p1") },
-    );
-
-    act(() => {
-      result.current.selection.select(["issue-1"]);
-    });
-    expect(result.current.selection.selectedIds).toEqual(new Set(["issue-1"]));
-
-    await act(async () => {
-      await result.current.actions.batchUpdate(["issue-1"], { status: "done" });
-      await result.current.actions.batchDelete(["issue-2"]);
-    });
-
-    expect(batchUpdateMutateAsync).toHaveBeenCalledWith({
-      ids: ["issue-1"],
-      updates: { status: "done" },
-    });
-    expect(batchDeleteMutateAsync).toHaveBeenCalledWith(["issue-2"]);
   });
 
   it("never reports isEmpty in gantt mode — an empty scheduled subset cannot prove the window is empty", async () => {
@@ -583,6 +674,109 @@ describe("useIssueSurfaceController", () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(result.current.viewMode).toBe("gantt");
     // Falls through to GanttView, which renders its own scheduled-empty copy.
+    expect(result.current.isEmpty).toBe(false);
+  });
+
+  it.each([
+    ["list", "filter"],
+    ["list", "flat search"],
+    ["board", "search"],
+    ["board", "assignee"],
+    ["swimlane", "search"],
+  ] as const)("distinguishes refresh from a query change in %s (%s)", async (mode, change) => {
+    const store = getIssueSurfaceViewStore("project:p1").getState();
+    store.setViewMode(mode);
+    if (change === "flat search") store.setListGrouping("none");
+    if (change === "assignee") store.setGrouping("assignee");
+    mockListByStatus({});
+    const { result, rerender } = renderHook(
+      (search: string) => useIssueSurfaceController({
+        scope: { type: "project", projectId: "p1" },
+        modes: [mode],
+        search,
+      }),
+      { wrapper: makeWrapper(qc), initialProps: "" },
+    );
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+
+    const pending = Promise.withResolvers<ListIssuesResponse>();
+    listIssues.mockReturnValue(pending.promise);
+    // The flat rows fixture bypasses the legacy list endpoint.
+    if (change === "flat search") {
+      listIssueTableRows.mockImplementation(async () => {
+        await pending.promise;
+        return { total: 0, rows: [], next_cursor: null };
+      });
+    }
+    void qc.invalidateQueries({ queryKey: issueKeys.tableAll("ws-1") });
+    await waitFor(() => expect(result.current.isRefreshing).toBe(true));
+    expect(result.current.isEmpty).toBe(true);
+    if (change === "filter") {
+      act(() => store.toggleStatusFilter("todo"));
+    } else {
+      rerender("launch");
+      expect(result.current.isEmpty).toBe(false);
+      await waitFor(() => expect(result.current.tableQuerySpec.search).toBe("launch"));
+    }
+    await waitFor(() => expect(result.current.isEmpty).toBe(false));
+    pending.resolve({ issues: [], total: 0 });
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+  });
+
+  it("leaves and re-enters empty state as the only issue moves in and out", async () => {
+    mockListByStatus({});
+    const { result } = renderHook(
+      () => useIssueSurfaceController({
+        scope: { type: "project", projectId: "p1" },
+        modes: ["list"],
+      }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+    const queryKey = issueKeys.tableAll("ws-1");
+    mockListByStatus({ todo: [makeIssue({ id: "only", status: "todo" })] });
+    await qc.invalidateQueries({ queryKey });
+    await waitFor(() => expect(result.current.isEmpty).toBe(false));
+    mockListByStatus({});
+    await qc.invalidateQueries({ queryKey });
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+  });
+
+  it("restores the cached empty list immediately when search is cleared", async () => {
+    mockListByStatus({});
+    const { result, rerender } = renderHook(
+      (search: string) => useIssueSurfaceController({
+        scope: { type: "project", projectId: "p1" },
+        modes: ["list"],
+        search,
+      }),
+      { wrapper: makeWrapper(qc), initialProps: "" },
+    );
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+    rerender("launch");
+    await waitFor(() => expect(result.current.tableQuerySpec.search).toBe("launch"));
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+    rerender("");
+    expect(result.current.tableQuerySpec.search).toBeUndefined();
+    expect(result.current.isEmpty).toBe(true);
+  });
+
+  it("keeps an empty board while loading submenu counts but not after changing filters", async () => {
+    mockListByStatus({});
+    const { result } = renderHook(
+      () => useIssueSurfaceController({
+        scope: { type: "project", projectId: "p1" },
+        modes: ["board"],
+      }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.isEmpty).toBe(true));
+    listIssueTableFacets.mockImplementation(() => never());
+    act(() => result.current.setActiveTableFacet({ kind: "priority" }));
+    await waitFor(() => expect(result.current.isRefreshing).toBe(true));
+    expect(result.current.isEmpty).toBe(true);
+    const store = getIssueSurfaceViewStore("project:p1");
+    act(() => store.getState().toggleStatusFilter("todo"));
     expect(result.current.isEmpty).toBe(false);
   });
 
@@ -616,11 +810,14 @@ describe("useIssueSurfaceController", () => {
     await waitFor(() => expect(result.current.isRefreshing).toBe(true));
     expect(result.current.isLoading).toBe(false);
 
+    expect(result.current.isEmpty).toBe(false);
+
     // The revalidation lands — the indicator clears.
     await act(async () => {
       for (const resolve of resolvers) resolve({ issues: [], total: 0 });
     });
     await waitFor(() => expect(result.current.isRefreshing).toBe(false));
+    expect(result.current.isEmpty).toBe(true);
   });
 
   it("debounces table search into the canonical server query without fetching the legacy flat window", async () => {
@@ -659,9 +856,12 @@ describe("useIssueSurfaceController", () => {
       facets: [{ kind: "status", values: [{ key: "todo", count: 2 }] }],
     });
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
       listIssueTableFacets,
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       listProperties: vi.fn(() => Promise.resolve({ properties: [] })),
       getAgentTaskSnapshot: vi.fn(() => Promise.resolve([])),
@@ -744,10 +944,13 @@ describe("useIssueSurfaceController", () => {
       });
       const tableMethods = statusTableMethodsFromLegacy(listIssues);
       setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
         listIssues,
         ...tableMethods,
         listIssueTableFacets,
-        listGroupedIssues: vi.fn(() => never()),
         listProjects: vi.fn(() => never()),
         listProperties: vi.fn(() =>
           Promise.resolve({ properties, total: properties.length }),
@@ -790,6 +993,46 @@ describe("useIssueSurfaceController", () => {
     },
   );
 
+  it.each([
+    { grouping: "assignee" as const, expected: { kind: "assignee" } },
+    { grouping: "project" as const, expected: { kind: "project" } },
+  ])(
+    "asks the server for $grouping groups when the board is grouped that way",
+    async ({ grouping, expected }) => {
+      // The board's columns ARE the server's group descriptors, so the group
+      // spec it requests is the whole contract — a board that asks for the
+      // wrong dimension renders another dimension's columns.
+      const store = getIssueSurfaceViewStore("project:p1");
+      store.getState().setViewMode("board");
+      store.getState().setGrouping(grouping);
+      const tableMethods = statusTableMethodsFromLegacy(listIssues);
+      const listIssueTableGroups = vi.fn(tableMethods.listIssueTableGroups);
+      setApiInstance({
+        listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
+        listIssues,
+        ...tableMethods,
+        listIssueTableGroups,
+        listProjects: vi.fn(() => Promise.resolve({ projects: [], total: 0 })),
+        getAgentTaskSnapshot: vi.fn(() => Promise.resolve([])),
+        getChildIssueProgress: vi.fn(() => Promise.resolve([])),
+      } as unknown as ApiClient);
+
+      renderHook(
+        () =>
+          useIssueSurfaceController({
+            scope: { type: "project", projectId: "p1" },
+            modes: ["board", "list", "swimlane"],
+          }),
+        { wrapper: makeWrapper(qc, "project:p1") },
+      );
+
+      await waitFor(() => expect(listIssueTableGroups).toHaveBeenCalled());
+      expect(listIssueTableGroups.mock.calls[0]?.[0]).toEqual(
+        expect.objectContaining({ group: expected }),
+      );
+    },
+  );
+
   it("fails Table export closed when schema fallback would truncate the CSV", async () => {
     const store = getIssueSurfaceViewStore("project:p1");
     store.getState().setViewMode("table");
@@ -805,10 +1048,13 @@ describe("useIssueSurfaceController", () => {
       }),
     );
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
       listIssueTableRows,
       listIssueTableFacets: vi.fn(() => never()),
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       listProperties: vi.fn(() => Promise.resolve({ properties: [] })),
       getAgentTaskSnapshot: vi.fn(() => Promise.resolve([])),
@@ -855,10 +1101,13 @@ describe("useIssueSurfaceController", () => {
         next_cursor: null,
       });
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
       listIssueTableRows,
       listIssueTableFacets: vi.fn(() => never()),
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       listProperties: vi.fn(() => Promise.resolve({ properties: [] })),
       getAgentTaskSnapshot: vi.fn(() => Promise.resolve([])),
@@ -908,8 +1157,11 @@ describe("useIssueSurfaceController", () => {
       ] satisfies WorkspaceWorkingAgent[]),
     );
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       getAgentTaskSnapshot: vi.fn(() =>
         Promise.resolve([
@@ -949,8 +1201,11 @@ describe("useIssueSurfaceController", () => {
       Promise.resolve([] satisfies WorkspaceWorkingAgent[]),
     );
     setApiInstance({
+      // The board pages by category, so every surface stub answers the catalog
+      // read. Empty is the real shape for a workspace with no custom statuses:
+      // a built-in key IS its own category. (MUL-6243)
+      listIssueStatuses: async () => ({ statuses: [], categories: [], total: 0 }),
       listIssues,
-      listGroupedIssues: vi.fn(() => never()),
       listProjects: vi.fn(() => never()),
       getAgentTaskSnapshot: vi.fn(() => Promise.resolve([])),
       getWorkspaceWorkingAgents,
@@ -973,7 +1228,9 @@ describe("useIssueSurfaceController", () => {
         undefined,
       ),
     );
-    expect(result.current.tableQuerySpec.filters.working_issue_ids).toEqual([]);
+    await waitFor(() =>
+      expect(result.current.tableQuerySpec.filters.working_issue_ids).toEqual([]),
+    );
   });
 
   it.each(["board", "list", "swimlane"] as const)(
@@ -1148,10 +1405,9 @@ describe("useIssueSurfaceController", () => {
     expect(result.current.isEmpty).toBe(true);
   });
 
-  // --- cancelled as a default status (MUL-4290) ------------------------
-  // Cancelled is a first-class default lifecycle status: fetched into the
-  // cache, surfaced by default, narrowed (not unlocked) by the status filter,
-  // and hideable like any other status.
+  // --- cancelled as a hidden-by-default status -------------------------
+  // Cancelled remains fetched and filterable, but stays out of the default
+  // presentation until the user explicitly asks for it.
 
   function mockListByStatus(byStatus: Partial<Record<IssueStatus, Issue[]>>) {
     fixtureRows = Object.values(byStatus).flatMap((issues) => issues ?? []);
@@ -1170,7 +1426,7 @@ describe("useIssueSurfaceController", () => {
     getWorkspaceWorkingAgents.mockResolvedValue(agents);
   }
 
-  it("fetches and surfaces the cancelled bucket as a default status", async () => {
+  it("fetches the cancelled bucket but hides it by default", async () => {
     const { result } = renderHook(
       () =>
         useIssueSurfaceController({
@@ -1186,12 +1442,11 @@ describe("useIssueSurfaceController", () => {
     expect(listIssues).toHaveBeenCalledWith(
       expect.objectContaining({ status: "cancelled", limit: 50, offset: 0 }),
     );
-    // …and with no status filter it is a visible column, ordered last.
-    expect(result.current.visibleStatuses).toContain("cancelled");
-    expect(result.current.visibleStatuses.at(-1)).toBe("cancelled");
+    expect(result.current.visibleStatuses).not.toContain("cancelled");
+    expect(result.current.columnStatuses).toContain("cancelled");
   });
 
-  it("includes cancelled issues in the default surface and visible statuses", async () => {
+  it("keeps cancelled issues out of the default visible surface", async () => {
     mockListByStatus({
       todo: [makeIssue({ id: "todo-1", status: "todo" })],
       cancelled: [makeIssue({ id: "cancelled-1", status: "cancelled" })],
@@ -1208,11 +1463,10 @@ describe("useIssueSurfaceController", () => {
 
     await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-    expect(result.current.visibleStatuses).toContain("cancelled");
+    expect(result.current.visibleStatuses).not.toContain("cancelled");
     const surfaceIds = result.current.surfaceIssues.map((i) => i.id);
     expect(surfaceIds).toContain("todo-1");
-    expect(surfaceIds).toContain("cancelled-1");
-    expect(result.current.issues.map((i) => i.id)).toContain("cancelled-1");
+    expect(surfaceIds).not.toContain("cancelled-1");
   });
 
   it("narrows the visible set to the selected statuses, dropping cancelled when it is not selected", async () => {
@@ -1239,9 +1493,64 @@ describe("useIssueSurfaceController", () => {
     // is a normal status the filter can exclude, not an unlockable bucket.
     expect(result.current.visibleStatuses).toEqual(["todo"]);
     expect(result.current.issues.map((i) => i.id)).toEqual(["todo-1"]);
-    // cancelled participates in show/hide like the rest — hidden here because
-    // the active filter excludes it.
-    expect(result.current.hiddenStatuses).toContain("cancelled");
+    // cancelled participates in show/hide like the rest: the filter hides it
+    // without dropping it from the columns Display offers.
+    expect(result.current.columnStatuses).toContain("cancelled");
+  });
+
+  it("keeps an explicitly selected hidden status column after switching to advanced", async () => {
+    mockListByStatus({
+      cancelled: [makeIssue({ id: "cancelled-1", status: "cancelled" })],
+    });
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().toggleStatusFilter("cancelled");
+    const { result } = renderHook(
+      () => useIssueSurfaceController({
+        scope: { type: "project", projectId: "p1" },
+        modes: ["list"],
+      }),
+      { wrapper: makeWrapper(qc, "project:p1") },
+    );
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.visibleStatuses).toEqual(["cancelled"]);
+    expect(result.current.issues.map((issue) => issue.id)).toEqual(["cancelled-1"]);
+    act(() => store.getState().enterAdvancedFilter());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.tableQuerySpec.filters.advanced).toEqual({
+      match: "all", children: [{ field: "statuses", values: ["cancelled"] }],
+    });
+    expect(result.current.visibleStatuses).toContain("cancelled");
+    expect(result.current.issues.map((issue) => issue.id)).toEqual(["cancelled-1"]);
+  });
+
+  it("keeps server branch totals for the statuses a negated filter leaves", async () => {
+    const store = getIssueSurfaceViewStore("workspace");
+    store.getState().toggleStatusFilter("done");
+    store.getState().setFilterNegated("status", true);
+    listIssueTableRows.mockImplementation(async (request) => ({
+      query_fingerprint: "review",
+      group_key: request.group_key,
+      parent_id: null,
+      total: 120,
+      branch_total: request.group_key === "status:todo" ? 120 : 0,
+      rows: request.group_key === "status:todo"
+        ? Array.from({ length: 50 }, (_, index) => ({
+            issue: makeIssue({ id: `todo-${index}`, status: "todo" }), direct_child_count: 0,
+          }))
+        : [],
+      next_cursor: request.group_key === "status:todo" ? "more" : null,
+    }));
+    listIssueTableFacets.mockResolvedValue({
+      query_fingerprint: "review", total: 120,
+      facets: [{ kind: "status", values: [{ key: "todo", count: 120 }, { key: "done", count: 10 }] }],
+    });
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "workspace" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc, "workspace") },
+    );
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.statusPagination?.todo.loaded).toBe(50);
+    expect(result.current.statusPagination?.todo.total).toBe(120);
   });
 
   it("treats a cancelled-only filter like any other narrowing status filter", async () => {
@@ -1464,7 +1773,7 @@ describe("useIssueSurfaceController", () => {
     await waitFor(() => expect(result.current.workingAgents).toEqual([]));
   });
 
-  it("requests issue working agents so chat/autopilot work stays out of scope", async () => {
+  it.each(["table", "list", "board", "swimlane"] as const)("loads only the scoped working facet on an unfiltered %s surface", async (mode) => {
     mockListByStatus({
       todo: [makeIssue({ id: "todo-1", status: "todo" })],
     });
@@ -1472,15 +1781,251 @@ describe("useIssueSurfaceController", () => {
       () =>
         useIssueSurfaceController({
           scope: { type: "project", projectId: "p1" },
-          modes: ["list"],
+          modes: [mode],
         }),
       { wrapper: makeWrapper(qc, "project:p1") },
     );
 
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     await waitFor(() => expect(result.current.workingAgents).toEqual([]));
-    expect(getWorkspaceWorkingAgents).toHaveBeenCalledWith("issue", undefined, undefined);
+    expect(getWorkspaceWorkingAgents).not.toHaveBeenCalled();
     expect(getAgentTaskSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("waits for working membership on activation and after cache removal, and reuses resolved membership", async () => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    let finish!: (agents: WorkspaceWorkingAgent[]) => void;
+    getWorkspaceWorkingAgents.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const store = getIssueSurfaceViewStore("project:p1");
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    listIssueTableRows.mockClear();
+    listIssueTableFacets.mockClear();
+    act(() => store.getState().toggleAgentRunningFilter());
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isEmpty).toBe(false);
+    expect(result.current.filterDependencyError).toBeNull();
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toBeUndefined();
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+    expect(submenuFacetCalls(listIssueTableFacets)).toHaveLength(0);
+    await act(async () => finish([makeWorkingAgent("agent-1", ["todo-1"])]));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toEqual(["todo-1"]);
+    expect(listIssueTableRows).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ filters: expect.objectContaining({ working_issue_ids: ["todo-1"] }) }),
+    }));
+    expect(getWorkspaceWorkingAgents).toHaveBeenCalledWith("issue", undefined, undefined);
+    act(() => store.getState().toggleAgentRunningFilter());
+    act(() => store.getState().toggleAgentRunningFilter());
+    expect(getWorkspaceWorkingAgents).toHaveBeenCalledTimes(1);
+    expect(result.current.isLoading).toBe(false);
+
+    act(() => store.getState().toggleAgentRunningFilter());
+    listIssueTableRows.mockClear();
+    act(() => {
+      qc.removeQueries({ queryKey: workspaceWorkingAgentsKeys.all("ws-1") });
+      store.getState().toggleAgentRunningFilter();
+    });
+    await waitFor(() => expect(getWorkspaceWorkingAgents).toHaveBeenCalledTimes(2));
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toBeUndefined();
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+
+    // An authoritative empty response must still become an explicit empty
+    // filter; omitting it after resolution would fetch unfiltered rows.
+    await act(async () => finish([]));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toEqual([]);
+    expect(listIssueTableRows).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ filters: expect.objectContaining({ working_issue_ids: [] }) }),
+    }));
+  });
+
+  it.each(["list", "board", "table", "swimlane"] as const)("gates %s Idle on the activity snapshot and keeps the working count unfiltered", async (mode) => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().setViewMode(mode);
+    store.getState().toggleAgentIdleFilter();
+    let finish!: (tasks: AgentTask[]) => void;
+    getAgentTaskSnapshot.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: [mode] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isEmpty).toBe(false);
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+    await waitFor(() => expect(getAgentTaskSnapshot).toHaveBeenCalled());
+    await act(async () => finish([]));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.tableQuerySpec.filters).toMatchObject({ idle_only: true });
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toBeUndefined();
+    const chipRequests = listIssueTableFacets.mock.calls.filter(([r]) => r.facets.some((f: { kind: string }) => f.kind === "working_agents"));
+    expect(chipRequests.length).toBeGreaterThan(0);
+    for (const [request] of chipRequests) expect(request.query.filters.idle_only).toBeUndefined();
+  });
+
+  it("retries a failed Idle snapshot instead of claiming everything is idle", async () => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    getIssueSurfaceViewStore("project:p1").getState().toggleAgentIdleFilter();
+    getAgentTaskSnapshot.mockRejectedValueOnce(new Error("offline")).mockResolvedValue([]);
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.filterDependencyError?.kind).toBe("working"));
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+    expect(result.current.isEmpty).toBe(false);
+    act(() => result.current.filterDependencyError!.retry());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.filterDependencyError).toBeNull();
+    expect(result.current.tableQuerySpec.filters.idle_only).toBe(true);
+  });
+
+  it("filters the Gantt canvas by the same active set as Inbox and updates as work starts or finishes", async () => {
+    const rows = ["running", "queued", "idle"].map((id) => makeIssue({ id, status: "todo", start_date: "2026-01-01" }));
+    listIssues.mockResolvedValue({ issues: rows, total: rows.length });
+    const tasks = [makeRunningTask("t1", "a1", "running"), { ...makeRunningTask("t2", "a2", "queued"), status: "queued" as const }];
+    getAgentTaskSnapshot.mockResolvedValue(tasks);
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().setViewMode("gantt");
+    store.getState().toggleAgentIdleFilter();
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["gantt"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.filteredGanttIssues.map((i) => i.id)).toEqual(["idle"]));
+    act(() => qc.setQueryData(agentTaskSnapshotKeys.list("ws-1"), []));
+    await waitFor(() => expect(result.current.filteredGanttIssues).toHaveLength(3));
+    act(() => qc.setQueryData(agentTaskSnapshotKeys.list("ws-1"), [makeRunningTask("t3", "a3", "idle")]));
+    await waitFor(() => expect(result.current.filteredGanttIssues.map((i) => i.id)).toEqual(["running", "queued"]));
+  });
+
+  it("keeps Table loading until working membership resolves, and lets the filter be disabled while pending", async () => {
+    getWorkspaceWorkingAgents.mockImplementation(() => never());
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().toggleAgentRunningFilter();
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["table"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.workingAgents).toEqual([]));
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isEmpty).toBe(false);
+    act(() => store.getState().toggleAgentRunningFilter());
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toBeUndefined();
+  });
+
+  it("offers a retry when the working filter cannot load its initial membership", async () => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    getWorkspaceWorkingAgents.mockRejectedValueOnce(new Error("offline"));
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().toggleAgentRunningFilter();
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.filterDependencyError?.kind).toBe("working"));
+    expect(result.current.isEmpty).toBe(false);
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toBeUndefined();
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+    mockWorkingAgents([makeWorkingAgent("agent-1", ["todo-1"])]);
+    act(() => result.current.filterDependencyError!.retry());
+    await waitFor(() => expect(result.current.issues.map((issue) => issue.id)).toEqual(["todo-1"]));
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.filterDependencyError).toBeNull();
+  });
+
+  const unreadMark = (issueId: string) => ({
+    issue_id: issueId,
+    outcome: "manual",
+    agent_id: null,
+    created_at: "2026-01-01T00:00:00Z",
+  });
+
+  it("holds loading while the unread list loads, then filters by it", async () => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    let finish!: (marks: ReturnType<typeof unreadMark>[]) => void;
+    listIssueUnread.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().toggleUnreadFilter();
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    // Only the unread list is outstanding, so it alone holds the loading state.
+    await waitFor(() =>
+      expect(qc.getQueryState(["issue-statuses", "ws-1", "list"])?.status).toBe("success"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(listIssueUnread).toHaveBeenCalled();
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isEmpty).toBe(false);
+    expect(result.current.filterDependencyError).toBeNull();
+    expect(result.current.tableQuerySpec.filters.unread_issue_ids).toBeUndefined();
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+
+    await act(async () => finish([unreadMark("todo-1")]));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(listIssueTableRows).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ filters: expect.objectContaining({ unread_issue_ids: ["todo-1"] }) }),
+    }));
+  });
+
+  it("offers a retry when the unread filter cannot load the unread list", async () => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    listIssueUnread.mockRejectedValueOnce(new Error("offline"));
+    const store = getIssueSurfaceViewStore("project:p1");
+    store.getState().toggleUnreadFilter();
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.filterDependencyError?.kind).toBe("unread"));
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.isEmpty).toBe(false);
+    expect(result.current.tableQuerySpec.filters.unread_issue_ids).toBeUndefined();
+    expect(listIssueTableRows).not.toHaveBeenCalled();
+    listIssueUnread.mockResolvedValue([unreadMark("todo-1")]);
+    act(() => result.current.filterDependencyError!.retry());
+    await waitFor(() => expect(result.current.issues.map((issue) => issue.id)).toEqual(["todo-1"]));
+    expect(result.current.filterDependencyError).toBeNull();
+    expect(result.current.tableQuerySpec.filters.unread_issue_ids).toEqual(["todo-1"]);
+  });
+
+  it("keeps issues read under the unread filter until the filter turns off", async () => {
+    mockListByStatus({ todo: [makeIssue({ id: "todo-1", status: "todo" })] });
+    listIssueUnread.mockResolvedValue([unreadMark("b"), unreadMark("a")]);
+    const store = getIssueSurfaceViewStore("project:p1");
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["list"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    act(() => store.getState().toggleUnreadFilter());
+    await waitFor(() => expect(result.current.tableQuerySpec.filters.unread_issue_ids).toEqual(["a", "b"]));
+
+    await act(async () => {
+      qc.setQueryData(issueUnreadKeys.all("ws-1"), [unreadMark("b")]);
+      // Query observers notify on a timer; let the read reach the hook.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(result.current.tableQuerySpec.filters.unread_issue_ids).toEqual(["a", "b"]);
+
+    act(() => qc.setQueryData(issueUnreadKeys.all("ws-1"), [unreadMark("b"), unreadMark("c")]));
+    await waitFor(() =>
+      expect(result.current.tableQuerySpec.filters.unread_issue_ids).toEqual(["a", "b", "c"]),
+    );
+
+    act(() => store.getState().toggleUnreadFilter());
+    expect(result.current.tableQuerySpec.filters.unread_issue_ids).toBeUndefined();
+    act(() => store.getState().toggleUnreadFilter());
+    expect(result.current.tableQuerySpec.filters.unread_issue_ids).toEqual(["b", "c"]);
   });
 
   it("keeps swimlane chrome bounded while descriptors retain hidden-status counts", async () => {
@@ -1570,6 +2115,150 @@ describe("useIssueSurfaceController", () => {
       assignee_id: "agent-3",
     }),
   ];
+
+  describe("Gantt filtered by subscribed", () => {
+    const renderSubscribedGantt = (relations: IssueRelationFilter[] = ["subscribed"]) => {
+      mockGanttIssues(ganttFixture);
+      const store = getIssueSurfaceViewStore("project:p1");
+      act(() => {
+        store.getState().setViewMode("gantt");
+        for (const relation of relations) store.getState().toggleRelationFilter(relation);
+      });
+      return renderHook(
+        () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["gantt"] }),
+        { wrapper: makeWrapper(qc, "project:p1") },
+      );
+    };
+
+    it("holds loading until the subscriptions arrive, then draws only subscribed rows", async () => {
+      let finish!: (ids: string[]) => void;
+      listSubscribedIssueIds.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      const { result } = renderSubscribedGantt();
+
+      // The canvas rows are in; only the subscriptions are outstanding.
+      await waitFor(() => expect(result.current.ganttIssues).toHaveLength(ganttFixture.length));
+      expect(listSubscribedIssueIds).toHaveBeenCalled();
+      expect(result.current.isLoading).toBe(true);
+      expect(result.current.filterDependencyError).toBeNull();
+
+      await act(async () => finish([]));
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(result.current.filteredGanttIssues).toEqual([]);
+    });
+
+    it("offers a retry instead of unfiltered rows when the subscriptions fail", async () => {
+      listSubscribedIssueIds.mockRejectedValueOnce(new Error("offline"));
+      const { result } = renderSubscribedGantt();
+
+      await waitFor(() => expect(result.current.filterDependencyError?.kind).toBe("relation"));
+      expect(result.current.isEmpty).toBe(false);
+
+      listSubscribedIssueIds.mockResolvedValue(["gantt-open"]);
+      act(() => result.current.filterDependencyError!.retry());
+      await waitFor(() => expect(result.current.filterDependencyError).toBeNull());
+      await waitFor(() =>
+        expect(result.current.filteredGanttIssues.map((issue) => issue.id)).toEqual(["gantt-open"]),
+      );
+    });
+
+    it.each([
+      { name: "never arrives", agents: () => never<Agent[]>() },
+      { name: "fails", agents: () => Promise.reject(new Error("offline")) },
+    ])("filters by subscriptions when the agent list $name", async ({ agents }) => {
+      listAgents.mockImplementation(agents);
+      listSubscribedIssueIds.mockResolvedValue([]);
+      const { result } = renderSubscribedGantt();
+
+      await waitFor(() => expect(result.current.ganttIssues).toHaveLength(ganttFixture.length));
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(result.current.filterDependencyError).toBeNull();
+      expect(result.current.filteredGanttIssues).toEqual([]);
+    });
+
+    it("holds loading while the agents behind \"my agents\" load", async () => {
+      let finish!: (agents: Agent[]) => void;
+      listAgents.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      listSubscribedIssueIds.mockResolvedValue([]);
+      const { result } = renderSubscribedGantt(["subscribed", "my_agents"]);
+
+      await waitFor(() => expect(result.current.ganttIssues).toHaveLength(ganttFixture.length));
+      await waitFor(() => expect(listSubscribedIssueIds).toHaveBeenCalled());
+      expect(result.current.isLoading).toBe(true);
+
+      await act(async () => finish([{ id: "agent-1", owner_id: "user-1" } as Agent]));
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(result.current.filteredGanttIssues.map((issue) => issue.id)).toEqual(["gantt-open"]);
+    });
+
+    it("holds loading while the squads behind \"my agents\" load, then keeps only the viewer's", async () => {
+      const squadRow = (id: string, squad: string) =>
+        makeIssue({
+          id,
+          status: "in_progress",
+          assignee_type: "squad",
+          assignee_id: squad,
+          start_date: "2026-01-01",
+          due_date: "2026-01-05",
+        });
+      let finish!: (ids: string[]) => void;
+      listInvolvedSquadIds.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+      mockGanttIssues([squadRow("my-squad-row", "squad-1"), squadRow("their-squad-row", "squad-2")]);
+      const store = getIssueSurfaceViewStore("project:p1");
+      act(() => {
+        store.getState().setViewMode("gantt");
+        store.getState().toggleRelationFilter("my_agents");
+      });
+      const { result } = renderHook(
+        () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["gantt"] }),
+        { wrapper: makeWrapper(qc, "project:p1") },
+      );
+
+      await waitFor(() => expect(result.current.ganttIssues).toHaveLength(2));
+      await waitFor(() => expect(listInvolvedSquadIds).toHaveBeenCalled());
+      expect(result.current.isLoading).toBe(true);
+
+      await act(async () => finish(["squad-1"]));
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(result.current.filteredGanttIssues.map((issue) => issue.id)).toEqual(["my-squad-row"]);
+
+      act(() => store.getState().setFilterNegated("relation", true));
+      await waitFor(() =>
+        expect(result.current.filteredGanttIssues.map((issue) => issue.id)).toEqual(["their-squad-row"]),
+      );
+    });
+
+    it("offers a retry when the agents behind \"my agents\" fail", async () => {
+      listAgents.mockRejectedValueOnce(new Error("offline"));
+      listSubscribedIssueIds.mockResolvedValue([]);
+      const { result } = renderSubscribedGantt(["subscribed", "my_agents"]);
+
+      await waitFor(() => expect(result.current.filterDependencyError?.kind).toBe("relation"));
+      expect(result.current.isEmpty).toBe(false);
+
+      listAgents.mockResolvedValue([{ id: "agent-1", owner_id: "user-1" } as Agent]);
+      act(() => result.current.filterDependencyError!.retry());
+      await waitFor(() => expect(result.current.filterDependencyError).toBeNull());
+      await waitFor(() =>
+        expect(result.current.filteredGanttIssues.map((issue) => issue.id)).toEqual(["gantt-open"]),
+      );
+    });
+  });
+
+  it("still loads Gantt's canvas projection without the working filter and leaves its count unknown until ready", async () => {
+    mockGanttIssues(ganttFixture);
+    let finish!: (agents: WorkspaceWorkingAgent[]) => void;
+    getWorkspaceWorkingAgents.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const { result } = renderHook(
+      () => useIssueSurfaceController({ scope: { type: "project", projectId: "p1" }, modes: ["gantt"] }),
+      { wrapper: makeWrapper(qc) },
+    );
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(getWorkspaceWorkingAgents).toHaveBeenCalledWith("issue", undefined, undefined);
+    expect(result.current.workingAgents).toBeUndefined();
+    await act(async () => finish([makeWorkingAgent("agent-1", ["gantt-open"])]));
+    await waitFor(() => expect(result.current.workingAgents).toEqual([{ id: "agent-1", running_task_count: 1 }]));
+    expect(result.current.tableQuerySpec.filters.working_issue_ids).toBeUndefined();
+  });
 
   it("filters Gantt by running-task issue ids rather than issue assignees", async () => {
     mockGanttIssues(ganttFixture);

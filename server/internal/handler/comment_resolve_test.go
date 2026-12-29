@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -134,7 +135,7 @@ func newResolveTestFixture(t *testing.T) resolveTestFixture {
 		t.Fatalf("create issue: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, issueID)
+		testPool.Exec(context.Background(), testutil.DeleteIssueByID, issueID)
 	})
 
 	base := time.Now().UTC().Add(-1 * time.Hour).Truncate(time.Second)
@@ -204,8 +205,8 @@ func TestResolveComment_ScopedToThread(t *testing.T) {
 	}
 	fx := newResolveTestFixture(t)
 
-	resolveCommentHTTP(t, fx.B1)   // thread 1 resolution
-	resolveCommentHTTP(t, fx.A2)   // thread 2 resolution — must NOT touch thread 1
+	resolveCommentHTTP(t, fx.B1) // thread 1 resolution
+	resolveCommentHTTP(t, fx.A2) // thread 2 resolution — must NOT touch thread 1
 	if !commentResolved(t, fx.B1) {
 		t.Fatalf("b1 (thread 1) must stay resolved when a separate thread is resolved")
 	}

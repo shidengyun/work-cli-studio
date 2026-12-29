@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,9 +104,9 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		[]string{"--yolo", "--acp"},
 		filterCustomArgs(opts.CustomArgs, qoderBlockedArgs, b.cfg.Logger)...,
 	)
-	cmd := exec.CommandContext(runCtx, execPath, qoderArgs...)
+	cmd := b.cfg.commandAt(execPath).exec(runCtx, qoderArgs...)
 	hideAgentWindow(cmd)
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", qoderArgs)
+	b.cfg.logAgentCommand(cmd, newAgentCommandLogArgs(qoderArgs))
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
@@ -131,7 +134,7 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		return nil, fmt.Errorf("qoder stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := startOwnedProcessTree(cmd, b.cfg.Logger); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start qoder: %w", err)
 	}
@@ -212,12 +215,15 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		defer close(resCh)
 		defer func() {
 			stdin.Close()
-			_ = cmd.Wait()
+			_ = waitOwnedProcessTree(cmd)
 		}()
 
 		startTime := time.Now()
 		finalStatus := "completed"
 		var finalError string
+		// promptStopReason is the session/prompt stopReason, judged by
+		// failACPRunOnStopReason once every more specific outcome check ran.
+		var promptStopReason string
 		var sessionID string
 		// Set when the ACP runtime refuses the session we asked to
 		// resume. Only that is curable by starting a fresh session, so
@@ -244,7 +250,8 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		// advertise. See the matching comment in hermes.go for why
 		// unconditionally sending http/sse to a stdio-only ACP runtime
 		// tanks the whole session/new.
-		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "qoder", b.cfg.Logger)
+		var mcpDropNotice string
+		mcpServers, mcpDropNotice = filterACPMcpServersForTurn(mcpServers, extractACPMcpCapabilities(initResult), "qoder", b.cfg)
 
 		cwd := opts.Cwd
 		if cwd == "" {
@@ -258,9 +265,13 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("qoder session/resume failed: %v", err)
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				// A runtime that refuses the recorded id has to say so here:
+				// without ResumeRejected the daemon reads the bare failure as
+				// "checked, not a rejection", keeps the pointer and replays the
+				// same dead session on every later turn (GH #8116).
+				finalStatus, finalError, resumeRejected = classifyACPResumeFailure(
+					runCtx, "qoder", "session/resume", err, timeout, b.cfg.Logger)
+				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds(), ResumeRejected: resumeRejected}
 				return
 			}
 			var changed bool
@@ -309,7 +320,9 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				b.cfg.Logger.Warn("qoder set_session_model failed", "error", err, "requested_model", opts.Model)
 				finalStatus = "failed"
 				finalError = fmt.Sprintf("qoder could not switch to model %q: %v", opts.Model, err)
-				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
+				if setupFailureWithholdsSessionID(opts) {
+					sessionID = ""
+				} else if isACPSessionNotFound(err) {
 					// On a resumed session with a model override, the dead
 					// session surfaces here instead of at session/prompt.
 					// Clear the id so the daemon's resume-failure fallback
@@ -341,10 +354,13 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		// Flip just before session/prompt so history replay flushed during setup
 		// is dropped; every notification for this turn is processed afterward.
 		streamingCurrentTurn.Store(true)
+		// Let the daemon pin the resume pointer while the turn is in flight.
+		// Send it only after setup succeeds, so a failed setup leaves no pinned session.
+		msgStream.send(Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 		_, err = c.request(runCtx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
 			"prompt": []map[string]any{
-				{"type": "text", "text": userText},
+				{"type": "text", "text": userText + mcpDropNotice},
 			},
 		})
 		if err != nil {
@@ -373,15 +389,12 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		} else {
 			select {
 			case pr := <-promptDone:
+				promptStopReason = pr.stopReason
 				if pr.stopReason == "cancelled" {
 					finalStatus = "aborted"
 					finalError = "qoder cancelled the prompt"
 				}
-				c.usageMu.Lock()
-				c.usage.InputTokens += pr.usage.InputTokens
-				c.usage.OutputTokens += pr.usage.OutputTokens
-				c.usage.CacheReadTokens += pr.usage.CacheReadTokens
-				c.usageMu.Unlock()
+				c.mergeUsage(pr.usage)
 			default:
 			}
 			waitForACPNotificationQuiescence(runCtx, activity, readerDone, acpNotificationQuietTime, qoderReaderDrainGrace)
@@ -425,13 +438,14 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		// reports "completed" because session/prompt ends with stopReason=end_turn
 		// even though qodercli wrote a terminal error to stderr.
 		finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, providerErrorOutput, providerErr)
+		// session/prompt also answers successfully for a refused or capped turn;
+		// fail it here unless a more specific check above already explained it.
+		finalStatus, finalError = failACPRunOnStopReason("qoder", finalStatus, finalError, promptStopReason)
 
-		c.usageMu.Lock()
-		u := c.usage
-		c.usageMu.Unlock()
+		u := c.accumulatedUsage()
 
 		var usageMap map[string]TokenUsage
-		if u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 {
+		if acpUsagePresent(u) {
 			model := effectiveModel
 			if model == "" {
 				model = "unknown"
@@ -451,4 +465,53 @@ func (b *qoderBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 	}()
 
 	return &Session{Messages: msgStream.ch, Result: resCh}, nil
+}
+
+// QoderConfigDir resolves the native Qoder config directory the way the CLI
+// will see it: QODER_CONFIG_DIR from the inherited environment plus task
+// overrides, then a --config-dir in custom_args (shell-quoted values are
+// normalized like filterCustomArgs does), then ~/.qoder. A relative directory
+// resolves against cwd. The daemon uses it to find the session transcripts
+// Qoder keeps under <config dir>/projects/.
+func QoderConfigDir(extraEnv map[string]string, args []string, cwd string) (string, error) {
+	env := buildEnv(extraEnv)
+	dir, _ := lastAgentEnvValue(env, "QODER_CONFIG_DIR")
+	for i := 0; i < len(args); i++ {
+		arg := unshellQuoteArg(args[i])
+		if arg == "--" {
+			break
+		}
+		if value, ok := strings.CutPrefix(arg, "--config-dir="); ok {
+			dir = value
+		} else if arg == "--config-dir" {
+			i++
+			if i == len(args) || strings.HasPrefix(unshellQuoteArg(args[i]), "-") {
+				return "", fmt.Errorf("missing Qoder config directory")
+			}
+			dir = unshellQuoteArg(args[i])
+		}
+	}
+	if dir == "" {
+		homeKey := "HOME"
+		if runtime.GOOS == "windows" {
+			homeKey = "USERPROFILE"
+		}
+		home, _ := lastAgentEnvValue(env, homeKey)
+		if home == "" {
+			var err error
+			home, err = os.UserHomeDir()
+			if err != nil {
+				return "", fmt.Errorf("resolve home directory for Qoder config: %w", err)
+			}
+		}
+		dir = filepath.Join(home, ".qoder")
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(cwd, dir)
+	}
+	absoluteDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve Qoder config directory: %w", err)
+	}
+	return absoluteDir, nil
 }

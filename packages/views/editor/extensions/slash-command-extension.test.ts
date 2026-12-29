@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { SlashCommandExtension } from "./slash-command-extension";
 
@@ -67,7 +68,7 @@ describe("slash command tokenizer", () => {
       class: "slash-command",
     });
     expect(attrs).not.toHaveProperty("data-slash-id");
-    expect(text).toBe("/deploy");
+    expect(text).toBe("$deploy");
   });
 
   it("handles labels with escaped brackets", () => {

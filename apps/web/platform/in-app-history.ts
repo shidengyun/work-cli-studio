@@ -1,25 +1,9 @@
 /**
- * "Is there a Multica page behind this one?" for the web navigation adapter.
- *
- * Callers that want to step back (deleting an issue returns the user to the
- * list they opened it from) must not step back off the app when the current
- * page was opened cold — a shared link, a pasted URL, a new tab.
- *
- * Only the browser can answer this, and exactly one API does: the Navigation
- * API's `entries()` spans just the contiguous same-origin run around the
- * current entry, so arriving from an external site reports `canGoBack` false
- * even though the browser technically has somewhere to go. `history.length`
- * is no substitute — it counts other origins' entries too.
- *
- * Nothing else here is a guess. Counting the adapter's own `router.push`
- * calls looks like a workable fallback and is not: a push is a request, not a
- * committed history entry. Next drops it to `replaceState` when the canonical
- * URL is unchanged (`app-router.js`, the `pendingPush && href !== canonicalUrl`
- * branch), and pushes can also be superseded or abandoned mid-transition. Any
- * count derived from calls can therefore claim history that does not exist,
- * and a wrong `true` walks the user out of Multica — the precise failure this
- * exists to prevent. So where the browser cannot answer we report `false`,
- * and callers take their fallback path.
+ * Determine whether web navigation has a safe in-app back destination.
+ * Use Navigation API entries for committed same-origin history. history.length
+ * includes external entries, and counting router.push requests includes navigations
+ * that may be replaced or abandoned. Return false when the browser cannot prove
+ * a destination so callers use their fallback instead of leaving the app.
  */
 
 /** Minimal shape of the Navigation API — not in TypeScript's DOM lib yet. */
@@ -36,4 +20,63 @@ export function canGoBackInApp(): boolean {
     | NavigationApi
     | undefined;
   return navigation?.canGoBack === true;
+}
+
+type ReturnPathMarker = { from: string; to: string };
+
+function currentMarker(): ReturnPathMarker | null {
+  const entry = window.history.state?.multicaReturnPath as ReturnPathMarker | undefined;
+  return entry && entry.to === window.location.href ? entry : null;
+}
+
+export function pushWithReturnPath(path: string): void {
+  const from = window.location.pathname;
+  const to = new URL(path, window.location.href).href;
+  // Next's native history integration updates useSearchParams for this
+  // same-page navigation. The marker survives reload and history traversal.
+  window.history.pushState({ multicaReturnPath: { from, to } }, "", to);
+}
+
+/**
+ * The path and query of the current entry when it was pushed from `from`
+ * (see `pushWithReturnPath`), otherwise null. Lets a page tell two entries
+ * with the same URL apart, such as a list and a new draft opened over it.
+ */
+export function returnEntryPath(from: string): string | null {
+  const entry = currentMarker();
+  if (entry?.from !== from) return null;
+  const url = new URL(entry.to);
+  return url.pathname + url.search;
+}
+
+/**
+ * Replace the current entry's URL and keep its return path. Returns false,
+ * changing nothing, when the current entry has none.
+ */
+export function replaceReturnEntry(path: string): boolean {
+  const entry = currentMarker();
+  if (!entry) return false;
+  const to = new URL(path, window.location.href).href;
+  window.history.replaceState({ multicaReturnPath: { from: entry.from, to } }, "", to);
+  return true;
+}
+
+let returnPathBackPending = false;
+
+export function backToReturnPath(path: string): boolean {
+  const entry = currentMarker();
+  if (entry?.from !== path) return false;
+  // Consume repeated Back requests until this history traversal commits.
+  if (returnPathBackPending) return true;
+  returnPathBackPending = true;
+  const finishTraversal = () => {
+    returnPathBackPending = false;
+    window.removeEventListener("popstate", finishTraversal);
+    window.removeEventListener("pagehide", finishTraversal);
+  };
+  window.addEventListener("popstate", finishTraversal);
+  // A cached document can be hidden before receiving a popstate.
+  window.addEventListener("pagehide", finishTraversal);
+  window.history.back();
+  return true;
 }

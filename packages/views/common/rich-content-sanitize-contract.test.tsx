@@ -54,6 +54,8 @@ vi.mock("@multica/core/paths", () => ({
 
 vi.mock("../navigation", () => ({
   useNavigation: () => ({ push: vi.fn(), openInNewTab: vi.fn() }),
+  useOptionalNavigation: () => ({ push: vi.fn(), openInNewTab: vi.fn() }),
+  resolveClickIntent: () => "push",
   useAppOrigin: () => null,
   AppLink: ({ href, children }: { href: string; children: React.ReactNode }) => (
     <a href={href}>{children}</a>
@@ -165,7 +167,7 @@ describe.each(SURFACES)("sanitize contract — $name", ({ render: renderSurface 
   it("allows the slash:// protocol", () => {
     const container = renderSurface("[/deploy](slash://skill/abc-123)");
 
-    expect(container.querySelector(".slash-command")?.textContent).toBe("/deploy");
+    expect(container.querySelector(".slash-command")?.textContent).toBe("$deploy");
   });
 });
 

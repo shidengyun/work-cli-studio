@@ -5,7 +5,7 @@
  *   - Live (under the StatusPill while a task is in flight), AND
  *   - Persisted (under the assistant bubble once the message has landed)
  *
- * Process steps (thinking / tool_use / tool_result / error) collapse
+ * Process steps (everything but text) collapse
  * behind a single "N steps" toggle. Final text is NOT rendered here —
  * the parent renders the assistant message's `content` (or the latest
  * streaming text) as its own markdown block.
@@ -29,6 +29,8 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { TABULAR_NUMS } from "@/lib/typography";
+import { useT } from "@/lib/i18n";
 
 interface Props {
   items: TaskMessagePayload[];
@@ -39,6 +41,7 @@ interface Props {
 
 export function ChatTimeline({ items, isStreaming = false }: Props) {
   const processSteps = items.filter((i) => i.type !== "text");
+  const { t } = useT("chat");
   if (processSteps.length === 0) return null;
 
   return (
@@ -46,15 +49,19 @@ export function ChatTimeline({ items, isStreaming = false }: Props) {
       <CollapsibleTrigger asChild>
         <View
           accessibilityRole="button"
-          accessibilityLabel={`${processSteps.length} step${processSteps.length === 1 ? "" : "s"}`}
+          accessibilityLabel={t("timeline.steps_count", {
+            count: processSteps.length,
+          })}
           className="flex-row items-center gap-1 active:opacity-70"
         >
           <Ionicons name="chevron-forward" size={12} color="#71717a" />
           {isStreaming ? <StreamingDot /> : null}
-          <Text className="text-xs text-muted-foreground">
-            {processSteps.length === 1
-              ? "1 step"
-              : `${processSteps.length} steps`}
+          <Text
+            className="text-xs text-muted-foreground shrink"
+            numberOfLines={1}
+            style={TABULAR_NUMS}
+          >
+            {t("timeline.steps_count", { count: processSteps.length })}
           </Text>
         </View>
       </CollapsibleTrigger>
@@ -86,6 +93,8 @@ function StepRow({ item }: { item: TaskMessagePayload }) {
       return <ToolResultRow item={item} />;
     case "error":
       return <ErrorRow item={item} />;
+    case "notice":
+      return <NoticeRow item={item} />;
     default:
       return null;
   }
@@ -124,19 +133,27 @@ function ThinkingRow({ item }: { item: TaskMessagePayload }) {
 
 function ToolCallRow({ item }: { item: TaskMessagePayload }) {
   const summary = getToolSummary(item);
+  const { t } = useT("chat");
   const hasInput = !!item.input && Object.keys(item.input).length > 0;
   // If the call has no expandable input, render a non-interactive row —
   // wrapping a static row in Collapsible adds a wasted tap target.
   if (!hasInput) {
     return (
-      <View className="py-0.5 flex-row items-center gap-1.5">
+      <View className="py-0.5 flex-row items-center gap-1.5 min-w-0">
         <View style={{ width: 12 }} />
-        <Text className="text-xs font-medium text-foreground">
-          {item.tool ?? "tool"}
+        <Text
+          className={
+            summary
+              ? "text-xs font-medium text-foreground shrink-0 max-w-[45%]"
+              : "flex-1 min-w-0 text-xs font-medium text-foreground"
+          }
+          numberOfLines={1}
+        >
+          {item.tool ?? t("timeline.tool")}
         </Text>
         {summary ? (
           <Text
-            className="flex-1 text-xs text-muted-foreground"
+            className="flex-1 min-w-0 text-xs text-muted-foreground"
             numberOfLines={1}
           >
             {summary}
@@ -148,14 +165,21 @@ function ToolCallRow({ item }: { item: TaskMessagePayload }) {
   return (
     <Collapsible>
       <CollapsibleTrigger asChild>
-        <View className="py-0.5 flex-row items-center gap-1.5 active:opacity-70">
+        <View className="py-0.5 flex-row items-center gap-1.5 min-w-0 active:opacity-70">
           <Ionicons name="chevron-forward" size={12} color="#71717a" />
-          <Text className="text-xs font-medium text-foreground">
-            {item.tool ?? "tool"}
+          <Text
+            className={
+              summary
+                ? "text-xs font-medium text-foreground shrink-0 max-w-[45%]"
+                : "flex-1 min-w-0 text-xs font-medium text-foreground"
+            }
+            numberOfLines={1}
+          >
+            {item.tool ?? t("timeline.tool")}
           </Text>
           {summary ? (
             <Text
-              className="flex-1 text-xs text-muted-foreground"
+              className="flex-1 min-w-0 text-xs text-muted-foreground"
               numberOfLines={1}
             >
               {summary}
@@ -164,7 +188,7 @@ function ToolCallRow({ item }: { item: TaskMessagePayload }) {
         </View>
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <View className="ml-4 mt-1 rounded bg-muted/40 px-2 py-1.5">
+        <View className="ml-4 mt-1 rounded-xs bg-muted/40 px-2 py-1.5">
           <Text className="text-xs text-muted-foreground">
             {JSON.stringify(item.input, null, 2)}
           </Text>
@@ -176,9 +200,12 @@ function ToolCallRow({ item }: { item: TaskMessagePayload }) {
 
 function ToolResultRow({ item }: { item: TaskMessagePayload }) {
   const output = item.output ?? "";
+  const { t } = useT("chat");
   if (!output) return null;
   const preview = output.length > 80 ? `${output.slice(0, 80)}…` : output;
-  const prefix = item.tool ? `${item.tool} result: ` : "result: ";
+  const prefix = item.tool
+    ? t("timeline.tool_result_named", { tool: item.tool })
+    : t("timeline.tool_result_unnamed");
   return (
     <Collapsible>
       <CollapsibleTrigger asChild>
@@ -199,10 +226,10 @@ function ToolResultRow({ item }: { item: TaskMessagePayload }) {
         </View>
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <View className="ml-4 mt-1 rounded bg-muted/40 px-2 py-1.5">
+        <View className="ml-4 mt-1 rounded-xs bg-muted/40 px-2 py-1.5">
           <Text className="text-xs text-muted-foreground">
             {output.length > 4000
-              ? `${output.slice(0, 4000)}\n…(truncated)`
+              ? `${output.slice(0, 4000)}\n${t("timeline.truncated")}`
               : output}
           </Text>
         </View>
@@ -212,6 +239,7 @@ function ToolResultRow({ item }: { item: TaskMessagePayload }) {
 }
 
 function ErrorRow({ item }: { item: TaskMessagePayload }) {
+  const { t } = useT("chat");
   return (
     <View className="py-0.5 flex-row items-start gap-1.5">
       <Ionicons
@@ -221,7 +249,24 @@ function ErrorRow({ item }: { item: TaskMessagePayload }) {
         style={{ marginTop: 2 }}
       />
       <Text className="flex-1 text-xs text-destructive" numberOfLines={3}>
-        {item.content}
+        {item.content || t("timeline.error")}
+      </Text>
+    </View>
+  );
+}
+
+function NoticeRow({ item }: { item: TaskMessagePayload }) {
+  if (!item.content) return null;
+  return (
+    <View className="py-0.5 flex-row items-start gap-1.5">
+      <Ionicons
+        name="warning-outline"
+        size={12}
+        color="#71717a"
+        style={{ marginTop: 2 }}
+      />
+      <Text className="flex-1 text-xs text-muted-foreground">
+        {item.content.trim()}
       </Text>
     </View>
   );

@@ -7,8 +7,10 @@
  *   - agentListOptions        ← agent:status / created / archived / restored
  *   - agentTaskSnapshotOptions← task:queued / dispatch / completed / failed /
  *                               cancelled
+ * and agentNameListOptions, the names of agents outside that list, on agent
+ * edits (not on status_only updates, which rename nothing).
  *
- * Deliberately NOT subscribed (cellular-data rule, apps/mobile/CLAUDE.md):
+ * Deliberately NOT subscribed (avoids cellular churn):
  *   - daemon:heartbeat — every 15s × in-online runtime; web also skips it
  *     (packages/core/realtime/use-realtime-sync.ts:147). An invalidate per
  *     heartbeat would refetch agents+runtimes+snapshot 4× a minute per
@@ -16,8 +18,7 @@
  *   - task:progress / task:message — fire many times per active task. The
  *     presence cache only needs lifecycle transitions, not per-step updates.
  *
- * Reconnect: re-invalidate runtimes + snapshot (NOT agents — agent identity
- * doesn't drift while we're offline; runtime status and task counts do).
+ * Reconnect: re-invalidate runtimes + agents + names + snapshot after missed events.
  */
 import { useQueryClient } from "@tanstack/react-query";
 import { useWSSubscriptions } from "@/lib/use-ws-subscriptions";
@@ -35,23 +36,29 @@ export function usePresenceRealtime() {
         queryClient.invalidateQueries({ queryKey: runtimesKey });
       const invalidateAgents = () =>
         queryClient.invalidateQueries({ queryKey: agentsKey });
+      const invalidateAgentNames = () =>
+        queryClient.invalidateQueries({ queryKey: ["agent-names", wsId] });
+      const onAgentEvent = (payload: unknown) => {
+        invalidateAgents();
+        const { status_only } = (payload ?? {}) as { status_only?: boolean };
+        if (status_only !== true) invalidateAgentNames();
+      };
       const invalidateSnapshot = () =>
         queryClient.invalidateQueries({ queryKey: snapshotKey });
 
       return [
-        // Daemon lifecycle — register events mean a runtime came online or
-        // re-registered; the sweeper's offline transitions are NOT pushed as
-        // a WS event, but the next agent:status / task:* event will pull a
-        // fresh runtime list anyway, and the 30s wall-clock tick masks the
-        // gap. Heartbeats deliberately omitted.
-        ws.on("daemon:register", invalidateRuntimes),
+        // Daemon lifecycle; heartbeats deliberately omitted.
+        ws.on("daemon:register", () => {
+          invalidateRuntimes();
+          invalidateAgents();
+        }),
 
         // Agent identity churn — visible in pickers / chat header straight
         // away, so invalidate the cached list.
-        ws.on("agent:status", invalidateAgents),
-        ws.on("agent:created", invalidateAgents),
-        ws.on("agent:archived", invalidateAgents),
-        ws.on("agent:restored", invalidateAgents),
+        ws.on("agent:status", onAgentEvent),
+        ws.on("agent:created", onAgentEvent),
+        ws.on("agent:archived", onAgentEvent),
+        ws.on("agent:restored", onAgentEvent),
 
         // Task lifecycle — drives the workload dimension of presence and the
         // reserved-for-P1 peek sheet. progress / message intentionally absent.
@@ -61,12 +68,11 @@ export function usePresenceRealtime() {
         ws.on("task:failed", invalidateSnapshot),
         ws.on("task:cancelled", invalidateSnapshot),
 
-        // We may have missed sweeper-driven runtime offline transitions
-        // while disconnected — refetch runtimes + snapshot. Agents not
-        // re-invalidated because agent:created / archived are rare enough
-        // that the user can pull-to-refresh if needed.
+        // Recover all presence inputs after missed sweeper transitions.
         ws.onReconnect(() => {
           invalidateRuntimes();
+          invalidateAgents();
+          invalidateAgentNames();
           invalidateSnapshot();
         }),
       ];

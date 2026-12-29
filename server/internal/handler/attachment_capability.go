@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,6 +58,18 @@ const (
 	// attachmentCapabilityKeyDomain separates this signing domain from
 	// every other HMAC the deployment derives from the same root secret.
 	attachmentCapabilityKeyDomain = "attachment-download-capability:"
+
+	// attachmentCapabilityDownloadIntent is folded into a forced-attachment
+	// ("download button") capability's signed message. This is deliberate
+	// headroom, not a fix for a current threat: today the load-intent and
+	// download-intent links are minted in the same response, and flipping a load
+	// link into a forced download only makes it *less* dangerous (inline is the
+	// risky disposition), so binding the intent stops nothing an attacker could
+	// exploit now. It is kept so that if a later intent ever grants more than the
+	// load link, the signature is already intent-bound and a lower-privilege link
+	// cannot be replayed as it. It rides the URL as dl=1; the empty (load) intent
+	// signs the historical three-field message, byte-identical.
+	attachmentCapabilityDownloadIntent = "attachment"
 )
 
 var (
@@ -83,12 +97,29 @@ func attachmentCapabilitySigningKey() []byte {
 // decimal timestamp, so no pair of (id, exp) values can be re-split into a
 // different pair that produces the same signed message.
 func signAttachmentCapability(attachmentID string, exp int64) string {
+	return signAttachmentCapabilityIntent(attachmentID, exp, "")
+}
+
+// signAttachmentCapabilityIntent signs the capability over (version, id, exp)
+// and, for a non-empty intent, an extra domain-separation term. The load-intent
+// capability (intent "") signs exactly the historical three-field message, so
+// its signatures stay byte-identical to before; the download-intent capability
+// (attachmentCapabilityDownloadIntent) appends "|attachment". Binding the intent
+// is forward-looking headroom, not a current mitigation — flipping today's two
+// intents is not itself exploitable (see attachmentCapabilityDownloadIntent) —
+// but it keeps the signature honest if a future intent is ever more privileged
+// than the load link.
+func signAttachmentCapabilityIntent(attachmentID string, exp int64, intent string) string {
 	mac := hmac.New(sha256.New, attachmentCapabilitySigningKey())
 	mac.Write([]byte(attachmentCapabilityVersion))
 	mac.Write([]byte("|"))
 	mac.Write([]byte(attachmentID))
 	mac.Write([]byte("|"))
 	mac.Write([]byte(strconv.FormatInt(exp, 10)))
+	if intent != "" {
+		mac.Write([]byte("|"))
+		mac.Write([]byte(intent))
+	}
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -108,13 +139,92 @@ func attachmentCapabilityPath(attachmentID string, now time.Time) string {
 		"&sig=" + signAttachmentCapability(attachmentID, exp)
 }
 
+// attachmentDownloadCapabilityPath builds the site-relative capability URL for a
+// forced-attachment ("download button") intent. Same short-lived, single-id
+// shape as attachmentCapabilityPath, plus dl=1 — which the redemption route
+// turns into a Content-Disposition: attachment. Kept separate, and separately
+// signed, so the load-intent link the preview path consumes keeps serving media
+// inline. Site-relative for the same reason: the inline-media re-sign hook only
+// upgrades absolute URLs, so it keeps ignoring this one.
+func attachmentDownloadCapabilityPath(attachmentID string, now time.Time) string {
+	exp := now.Add(attachmentCapabilityTTL).Unix()
+	return "/api/attachments/" + attachmentID + "/signed-download" +
+		"?exp=" + strconv.FormatInt(exp, 10) +
+		"&sig=" + signAttachmentCapabilityIntent(attachmentID, exp, attachmentCapabilityDownloadIntent) +
+		"&dl=1"
+}
+
+func signAttachmentCapabilityActor(attachmentID string, exp int64, intent, userID, taskID string) string {
+	mac := hmac.New(sha256.New, attachmentCapabilitySigningKey())
+	mac.Write([]byte(attachmentCapabilityVersion))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(attachmentID))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(strconv.FormatInt(exp, 10)))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(intent))
+	mac.Write([]byte("|uid="))
+	mac.Write([]byte(userID))
+	mac.Write([]byte("|tid="))
+	mac.Write([]byte(taskID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// attachmentActorCapabilityPath builds a site-relative capability URL bound to
+// the authenticated actor (userID and, for task tokens, taskID) so redemption
+// re-verifies live membership and project access before streaming bytes. Used
+// for project-chat attachments across every storage mode so revoking project
+// access invalidates already-minted preview and download links immediately.
+func attachmentActorCapabilityPath(attachmentID, userID, taskID string, now time.Time, forceDownload bool) string {
+	exp := now.Add(attachmentCapabilityTTL).Unix()
+	intent := ""
+	if forceDownload {
+		intent = attachmentCapabilityDownloadIntent
+	}
+	q := url.Values{}
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	if userID != "" {
+		q.Set("uid", userID)
+	}
+	if taskID != "" {
+		q.Set("tid", taskID)
+	}
+	if forceDownload {
+		q.Set("dl", "1")
+	}
+	q.Set("sig", signAttachmentCapabilityActor(attachmentID, exp, intent, userID, taskID))
+	return "/api/attachments/" + attachmentID + "/signed-download?" + q.Encode()
+}
+
+func verifyAttachmentActorCapability(attachmentID, rawExp, rawSig, intent, userID, taskID string, now time.Time) bool {
+	if attachmentID == "" || rawExp == "" || rawSig == "" || (userID == "" && taskID == "") {
+		return false
+	}
+	exp, err := strconv.ParseInt(rawExp, 10, 64)
+	if err != nil {
+		return false
+	}
+	if now.Unix() > exp {
+		return false
+	}
+	got, err := hex.DecodeString(rawSig)
+	if err != nil {
+		return false
+	}
+	want, err := hex.DecodeString(signAttachmentCapabilityActor(attachmentID, exp, intent, userID, taskID))
+	if err != nil {
+		return false
+	}
+	return hmac.Equal(got, want)
+}
+
 // verifyAttachmentCapability fails closed on every path: a missing field, an
 // unparseable expiry, an elapsed expiry, a malformed signature, and a
 // signature minted for a different attachment all return false.
 //
 // The signature covers the claimed expiry, so extending `exp` invalidates the
 // signature rather than extending the capability.
-func verifyAttachmentCapability(attachmentID, rawExp, rawSig string, now time.Time) bool {
+func verifyAttachmentCapability(attachmentID, rawExp, rawSig, intent string, now time.Time) bool {
 	if attachmentID == "" || rawExp == "" || rawSig == "" {
 		return false
 	}
@@ -129,16 +239,14 @@ func verifyAttachmentCapability(attachmentID, rawExp, rawSig string, now time.Ti
 	if err != nil {
 		return false
 	}
-	want, err := hex.DecodeString(signAttachmentCapability(attachmentID, exp))
+	want, err := hex.DecodeString(signAttachmentCapabilityIntent(attachmentID, exp, intent))
 	if err != nil {
 		return false
 	}
 	return hmac.Equal(got, want)
 }
 
-// ---------------------------------------------------------------------------
 // DownloadAttachmentWithCapability — GET /api/attachments/{id}/signed-download
-// ---------------------------------------------------------------------------
 //
 // Registered as a PUBLIC route. The capability in the query IS the credential,
 // and a native download request has nothing for middleware.Auth to read, so
@@ -154,7 +262,23 @@ func verifyAttachmentCapability(attachmentID, rawExp, rawSig string, now time.Ti
 func (h *Handler) DownloadAttachmentWithCapability(w http.ResponseWriter, r *http.Request) {
 	attachmentID := chi.URLParam(r, "id")
 	query := r.URL.Query()
-	if !verifyAttachmentCapability(attachmentID, query.Get("exp"), query.Get("sig"), time.Now()) {
+	// dl=1 is the forced-attachment ("download button") intent. It is covered by
+	// a distinct signature, so a load-intent link cannot flip itself to a
+	// download by appending dl=1 — the verification below would fail.
+	intent := ""
+	if query.Get("dl") == "1" {
+		intent = attachmentCapabilityDownloadIntent
+	}
+	actorUserID := strings.TrimSpace(query.Get("uid"))
+	actorTaskID := strings.TrimSpace(query.Get("tid"))
+	hasActor := actorUserID != "" || actorTaskID != ""
+	var validSig bool
+	if hasActor {
+		validSig = verifyAttachmentActorCapability(attachmentID, query.Get("exp"), query.Get("sig"), intent, actorUserID, actorTaskID, time.Now())
+	} else {
+		validSig = verifyAttachmentCapability(attachmentID, query.Get("exp"), query.Get("sig"), intent, time.Now())
+	}
+	if !validSig {
 		// One generic rejection for every reason, so a caller cannot
 		// distinguish "expired" from "forged" from "wrong attachment"
 		// and use the difference to probe the signer.
@@ -171,8 +295,37 @@ func (h *Handler) DownloadAttachmentWithCapability(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusNotFound, "attachment not found")
 		return
 	}
+	projectChat, err := h.isProjectMainChatAttachment(r.Context(), att)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve chat access")
+		return
+	}
+	if projectChat {
+		// Project-chat capabilities must carry a signed actor identity and pass
+		// a live workspace + project visibility check at redemption time so
+		// revoking access invalidates already-minted links immediately.
+		if !hasActor {
+			writeError(w, http.StatusNotFound, "attachment not found")
+			return
+		}
+		if actorTaskID == "" {
+			if _, err := h.getWorkspaceMember(r.Context(), actorUserID, uuidToString(att.WorkspaceID)); err != nil {
+				writeError(w, http.StatusNotFound, "attachment not found")
+				return
+			}
+		}
+		allowed, err := h.canReadProjectChatAttachmentForActor(r.Context(), att, actorUserID, actorTaskID != "", actorTaskID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to resolve chat access")
+			return
+		}
+		if !allowed {
+			writeError(w, http.StatusNotFound, "attachment not found")
+			return
+		}
+	}
 	if h.Storage == nil {
-		writeError(w, http.StatusServiceUnavailable, "storage not configured")
+		writeFeatureDisabled(w, "storage_not_configured", "storage not configured")
 		return
 	}
 
@@ -182,5 +335,5 @@ func (h *Handler) DownloadAttachmentWithCapability(w http.ResponseWriter, r *htt
 	// query out of the outbound Referer.
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
-	h.proxyAttachmentDownload(w, r, att, h.Storage.KeyFromURL(att.Url))
+	h.proxyAttachmentDownload(w, r, att, h.Storage.KeyFromURL(att.Url), intent == attachmentCapabilityDownloadIntent)
 }

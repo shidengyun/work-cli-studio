@@ -3,13 +3,16 @@ package middleware
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/featureflag"
 )
 
 // Context keys for workspace-scoped request data.
@@ -33,19 +36,15 @@ func WorkspaceIDFromContext(ctx context.Context) string {
 	return id
 }
 
-// SuperAdminReadFromContext reports whether a read-only request was authorized
-// through the instance-level super-admin bypass rather than workspace membership.
-func SuperAdminReadFromContext(ctx context.Context) bool {
-	ok, _ := ctx.Value(ctxKeySuperAdminRead).(bool)
-	return ok
-}
-
-// SetMemberContext injects workspace ID and member into the context.
-// This is useful for handlers that resolve the workspace from an entity lookup
-// and want to share the member with downstream code.
+// SetMemberContext injects workspace ID, member, and workspace-scoped feature
+// flag evaluation context into ctx.
 func SetMemberContext(ctx context.Context, workspaceID string, member db.Member) context.Context {
 	ctx = context.WithValue(ctx, ctxKeyWorkspaceID, workspaceID)
 	ctx = context.WithValue(ctx, ctxKeyMember, member)
+	ctx = featureflag.WithEvalContext(ctx, featureflag.EvalContext{
+		UserID:      util.UUIDToString(member.UserID),
+		WorkspaceID: workspaceID,
+	})
 	return ctx
 }
 
@@ -93,7 +92,9 @@ func ResolveWorkspaceIDFromRequest(r *http.Request, queries *db.Queries) string 
 	// after stripping any client-supplied X-Actor-Source. Any other
 	// workspace identifier on the request (slug header/query, ID
 	// query, URL param) is the agent trying to widen its blast
-	// radius — ignore it.
+	// radius — ignore it. Explicit selectors that conflict with the
+	// binding were already rejected by Auth (checkTaskTokenWorkspaceTarget,
+	// GitHub #9403); this branch is the backstop.
 	if r.Header.Get("X-Actor-Source") == "task_token" {
 		return r.Header.Get("X-Workspace-ID")
 	}
@@ -265,6 +266,10 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 					return
 				}
 			}
+			if pat, ok := PersonalAccessTokenFromContext(r.Context()); ok && pat.WorkspaceID != "" && workspaceID != pat.WorkspaceID {
+				writeError(w, http.StatusForbidden, "token is bound to a different workspace")
+				return
+			}
 
 			userID := r.Header.Get("X-User-ID")
 			if userID == "" {
@@ -296,6 +301,20 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 				writeError(w, http.StatusNotFound, "workspace not found")
 				return
 			}
+			ownRole := member.Role
+			member, err = CapMachineRole(r.Context(), queries, member)
+			if errors.Is(err, ErrTaskRunPersonNotMember) {
+				writeError(w, http.StatusForbidden, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to resolve workspace role")
+				return
+			}
+			if member.Role == "guest" && !GuestMayRequest(r) {
+				RefuseGuest(w, r)
+				return
+			}
 
 			if len(roles) > 0 {
 				allowed := false
@@ -306,6 +325,10 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 					}
 				}
 				if !allowed {
+					if slices.Contains(roles, ownRole) {
+						writeError(w, http.StatusForbidden, cappedRoleMessage(member.Role, roles))
+						return
+					}
 					writeError(w, http.StatusForbidden, "insufficient permissions")
 					return
 				}
@@ -317,11 +340,9 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 	}
 }
 
-func isReadMethod(method string) bool {
-	switch strings.ToUpper(method) {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return true
-	default:
-		return false
-	}
+// cappedRoleMessage explains a refusal caused by the machine-credential cap
+// rather than the account's own role, so an agent can tell its user who has to
+// act instead of retrying.
+func cappedRoleMessage(cappedRole string, required []string) string {
+	return fmt.Sprintf("this agent run is limited to the %s role: a run takes the lowest workspace role among the people behind it (the runtime owner, the agent owner and whoever triggered it), and a run no person triggered is limited to member. This action needs %s; ask someone with that role to do it directly in Multica", cappedRole, strings.Join(required, " or "))
 }

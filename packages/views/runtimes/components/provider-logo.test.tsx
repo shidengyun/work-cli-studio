@@ -1,37 +1,23 @@
-import { readFileSync } from "node:fs";
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import museappLogo from "./museapp-logo.svg";
 import { ProviderLogo } from "./provider-logo";
 
+// Vite inlines a small SVG as a data: URL and Next hands back a { src } object,
+// so the test compares against the imported asset itself rather than a filename.
+const museappSrc = typeof museappLogo === "string" ? museappLogo : museappLogo.src;
+
 describe("ProviderLogo", () => {
-  it("keeps the official Reasonix artwork", () => {
-    const logoSvg = readFileSync("runtimes/components/reasonix-logo.svg", "utf8");
-
-    expect(logoSvg).toContain('viewBox="0 0 64 64"');
-    expect(logoSvg).toContain('stop-color="#4f9dff"');
-    expect(logoSvg).toContain('stop-color="#c46bff"');
+  it("draws the Muse app mark rather than the generic fallback", () => {
+    const { container } = render(<ProviderLogo provider="museapp" className="h-4 w-4" />);
+    const img = container.querySelector("img");
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute("src")).toBe(museappSrc);
   });
 
-  it("renders the official Reasonix logo", () => {
-    const { container } = render(
-      <ProviderLogo provider="reasonix" className="runtime-logo" />,
-    );
-
-    const logo = container.querySelector('img[alt="Reasonix"]');
-
-    expect(logo?.getAttribute("src")).toBeTruthy();
-    expect(logo?.classList.contains("runtime-logo")).toBe(true);
-  });
-
-  it("renders the dedicated Qwen Code mark", () => {
-    const { container } = render(<ProviderLogo provider="qwen" className="runtime-logo" />);
-
-    const logo = container.querySelector('img[aria-hidden="true"]');
-    const logoSrc = decodeURIComponent(logo?.getAttribute("src") ?? "");
-
-    expect(logo?.getAttribute("alt")).toBe("");
-    expect(logoSrc).toContain("viewBox='0 0 141.38 140'");
-    expect(logoSrc).toContain("fill='#6D44E8'");
-    expect(logo?.classList.contains("runtime-logo")).toBe(true);
+  it("still falls back for a provider it has no mark for", () => {
+    const { container } = render(<ProviderLogo provider="no-such-provider" />);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("svg")).not.toBeNull();
   });
 });

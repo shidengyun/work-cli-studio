@@ -1,8 +1,13 @@
 {
   "attach_file": "添加附件",
-  "toggle_sidebar": "切换侧边栏",
-  "pagination_previous": "上一页",
-  "pagination_next": "下一页",
+  "toggle_sidebar": "切换左侧边栏",
   "copy_code": "复制代码",
-  "plain_text": "纯文本"
+  "plain_text": "纯文本",
+  "error_boundary": {
+    "title": "此区域显示时出现问题。",
+    "description": "发生了意外错误。",
+    "try_again": "重试",
+    "chunk_description": "这部分页面未能加载。请重新加载页面后重试。",
+    "reload": "重新加载"
+  }
 }

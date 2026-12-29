@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { runNowToastKind, runNowBlockedKey } from "./run-now-toast";
 
@@ -8,6 +9,7 @@ describe("runNowToastKind", () => {
   it("shows success only for explicit start statuses", () => {
     expect(runNowToastKind("issue_created")).toBe("success");
     expect(runNowToastKind("running")).toBe("success");
+    expect(runNowToastKind("completed")).toBe("success");
   });
 
   it("warns on a skipped (admission-blocked) run", () => {
@@ -33,6 +35,13 @@ describe("runNowBlockedKey", () => {
     expect(runNowBlockedKey("target_unavailable")).toBe("run_blocked_target_unavailable");
     expect(runNowBlockedKey("attribution_blocked")).toBe("run_blocked_attribution");
     expect(runNowBlockedKey("already_active")).toBe("run_blocked_already_active");
+    expect(runNowBlockedKey("quota_exceeded")).toBe("run_blocked_quota_exceeded");
+  });
+
+  it("maps runtime_access_denied to its dedicated key (PUCK-89)", () => {
+    expect(runNowBlockedKey("runtime_access_denied")).toBe(
+      "run_blocked_runtime_access_denied",
+    );
   });
 
   it("degrades an unknown or absent code to the generic message", () => {

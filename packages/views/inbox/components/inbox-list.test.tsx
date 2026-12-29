@@ -1,31 +1,43 @@
-import { forwardRef, useImperativeHandle } from "react";
+import { createRef, forwardRef, useImperativeHandle } from "react";
+import type { ListRange } from "react-virtuoso";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { InboxItem } from "@multica/core/types";
-import { InboxList } from "./inbox-list";
+import { InboxList, type InboxListHandle } from "./inbox-list";
 
 // jsdom has no layout, so the real Virtuoso measures a 0-height viewport and
 // renders nothing. The mock renders every row inline and exposes the handle
 // methods the list drives, so the keyboard behaviour is observable.
 const scrollIntoView = vi.hoisted(() => vi.fn());
+const scrollToIndex = vi.hoisted(() => vi.fn());
+let reportRange: ((range: ListRange) => void) | undefined;
 
 vi.mock("react-virtuoso", () => ({
   Virtuoso: forwardRef(function MockVirtuoso(
     {
       data,
       itemContent,
+      components,
+      endReached,
+      rangeChanged,
     }: {
+      components: { Footer: React.ComponentType };
+      endReached: () => void;
+      rangeChanged?: (range: ListRange) => void;
       data: InboxItem[];
       itemContent: (index: number, item: InboxItem) => React.ReactNode;
     },
     ref: React.Ref<unknown>,
   ) {
-    useImperativeHandle(ref, () => ({ scrollIntoView }));
+    reportRange = rangeChanged;
+    useImperativeHandle(ref, () => ({ scrollIntoView, scrollToIndex }));
     return (
       <div>
+        <button onClick={endReached}>Reach list end</button>
         {data.map((item, index) => (
           <div key={item.id}>{itemContent(index, item)}</div>
         ))}
+        <components.Footer />
       </div>
     );
   }),
@@ -49,7 +61,10 @@ vi.mock("./inbox-list-item", () => ({
   ),
 }));
 
-vi.mock("../../i18n", () => ({ useT: () => ({ t: () => "Inbox" }) }));
+vi.mock("../../i18n", async () => {
+  const strings = (await import("../../locales/en/inbox.json")).default;
+  return { useT: () => ({ t: (select: (value: typeof strings) => string) => select(strings) }) };
+});
 
 function item(id: string, overrides: Partial<InboxItem> = {}): InboxItem {
   return {
@@ -81,10 +96,7 @@ function renderList(selectedKey: string, onSelect = vi.fn()) {
       items={items}
       view="inbox"
       selectedKey={selectedKey}
-      archivedCount={0}
       onSelect={onSelect}
-      onAction={vi.fn()}
-      onOpenArchived={vi.fn()}
     />,
   );
   // The scroll container owns the key handler; it is the row's closest
@@ -103,6 +115,39 @@ beforeEach(() => {
 });
 
 describe("InboxList keyboard navigation", () => {
+  it("uses the rendered range offscreen and the heading position inside overscan", () => {
+    const listRef = createRef<InboxListHandle>();
+    const onBelowChange = vi.fn();
+    const { container } = render(
+      <InboxList
+        items={Array.from({ length: 100 }, (_, i) => item(String(i)))}
+        liveMotion={{ enterKeys: new Set(), arrivals: new Map(), allowExitRef: { current: false } }}
+        section={{ at: 60, header: "Updates", onBelowChange }}
+        listRef={listRef}
+        view="inbox"
+        selectedKey=""
+        onSelect={vi.fn()}
+      />,
+    );
+    reportRange!({ startIndex: 0, endIndex: 20 });
+    expect(onBelowChange).toHaveBeenLastCalledWith(true);
+    reportRange!({ startIndex: 50, endIndex: 70 });
+    const scroller = container.querySelector(".overflow-y-auto")!;
+    const heading = screen.getByText("Updates");
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, 500));
+    const bounds = vi.spyOn(heading, "getBoundingClientRect");
+    bounds.mockReturnValue(new DOMRect(0, 490, 300, 28));
+    fireEvent.scroll(scroller);
+    expect(onBelowChange).toHaveBeenLastCalledWith(true);
+    listRef.current!.scrollToSection("auto");
+    expect(scrollToIndex).toHaveBeenCalledWith({ index: 60, align: "start", behavior: "auto" });
+    bounds.mockReturnValue(new DOMRect(0, 420, 300, 28));
+    fireEvent.scroll(scroller);
+    expect(onBelowChange).toHaveBeenLastCalledWith(false);
+    reportRange!({ startIndex: 80, endIndex: 99 });
+    expect(onBelowChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("moves the selection down instead of scrolling", () => {
     const { scroller, onSelect } = renderList("issue-a");
 
@@ -190,5 +235,30 @@ describe("InboxList keyboard navigation", () => {
 
     expect(onSelect).toHaveBeenCalledWith(items[1]);
     expect(document.activeElement).toBe(scroller);
+  });
+});
+
+
+describe("InboxList archive pagination", () => {
+  it("loads at the end, suppresses automatic retries, and provides a retry button", () => {
+    const onLoadMore = vi.fn();
+    const props = { items, view: "archived" as const, selectedKey: "", onSelect: vi.fn(), onLoadMore };
+    const { rerender } = render(<InboxList {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Reach list end" }));
+    expect(onLoadMore).toHaveBeenCalledOnce();
+    onLoadMore.mockClear();
+    rerender(<InboxList {...props} loadMoreError />);
+    fireEvent.click(screen.getByRole("button", { name: "Reach list end" }));
+    expect(onLoadMore).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onLoadMore).toHaveBeenCalledOnce();
+    expect(screen.getByText("a")).toBeTruthy();
+  });
+
+  it("loads the next page when restored rows drain the loaded window", () => {
+    const onLoadMore = vi.fn();
+    render(<InboxList items={[]} view="archived" selectedKey="" onSelect={vi.fn()} onLoadMore={onLoadMore} />);
+    expect(onLoadMore).toHaveBeenCalledOnce();
+    expect(screen.queryByText("No archived notifications")).toBeNull();
   });
 });

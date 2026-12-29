@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -85,9 +84,9 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	// narrows the generic auto-approval policy; --workspace-only independently
 	// keeps configured extra write roots out of unattended tasks.
 	reasonixArgs := append(reasonixACPLaunchArgs(), filterCustomArgs(opts.CustomArgs, reasonixBlockedArgs, b.cfg.Logger)...)
-	cmd := exec.CommandContext(runCtx, execPath, reasonixArgs...)
+	cmd := b.cfg.commandAt(execPath).exec(runCtx, reasonixArgs...)
 	hideAgentWindow(cmd)
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", reasonixArgs)
+	b.cfg.logAgentCommand(cmd, newAgentCommandLogArgs(reasonixArgs, trustAgentCommandPositional(0, "acp")))
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
@@ -119,7 +118,7 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		return nil, fmt.Errorf("reasonix stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := startOwnedProcessTree(cmd, b.cfg.Logger); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start reasonix: %w", err)
 	}
@@ -148,8 +147,6 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	var streamingCurrentTurn atomic.Bool
 	var blockedQuestion atomic.Value // string; set by the stdout reader
 	var statusUsage reasonixStatusUsageTracker
-	var promptUsageMu sync.Mutex
-	var promptUsage TokenUsage
 
 	promptDone := make(chan hermesPromptResult, 1)
 	activity := make(chan struct{}, 1)
@@ -217,8 +214,7 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
+		scanner := newAgentStreamScanner(stdout)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line == "" {
@@ -226,7 +222,15 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			}
 			c.handleLine(line)
 		}
-		c.closeAllPending(fmt.Errorf("reasonix process exited"))
+		if scanErr := scanner.Err(); scanErr != nil {
+			// The run terminal state is unknown once the scanner stops: surface
+			// the transport fault instead of a generic exit. Close the read pipe
+			// first so a runtime still writing an oversized event cannot block.
+			_ = stdout.Close()
+			c.closeAllPending(fmt.Errorf("reasonix stdout scan failed: %w", scanErr))
+		} else {
+			c.closeAllPending(fmt.Errorf("reasonix process exited"))
+		}
 	}()
 
 	// Drive the ACP session lifecycle in a goroutine.
@@ -236,12 +240,15 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		defer close(resCh)
 		defer func() {
 			stdin.Close()
-			_ = cmd.Wait()
+			_ = waitOwnedProcessTree(cmd)
 		}()
 
 		startTime := time.Now()
 		finalStatus := "completed"
 		var finalError string
+		// promptStopReason is the session/prompt stopReason, judged by
+		// failACPRunOnStopReason once every more specific outcome check ran.
+		var promptStopReason string
 		var sessionID string
 		// Set when the ACP runtime refuses the session we asked to
 		// resume. Only that is curable by starting a fresh session, so
@@ -268,13 +275,19 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		// advertise. See the matching comment in hermes.go for the why —
 		// shipping an http/sse entry to a stdio-only runtime tanks the
 		// whole session/new.
-		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "reasonix", b.cfg.Logger)
+		var mcpDropNotice string
+		mcpServers, mcpDropNotice = filterACPMcpServersForTurn(mcpServers, extractACPMcpCapabilities(initResult), "reasonix", b.cfg)
 
 		// 2. Create or resume a session.
 		cwd := opts.Cwd
 		if cwd == "" {
 			cwd = "."
 		}
+
+		// sessionResult is whichever of session/new or session/resume produced
+		// this session. It carries the configOptions that the effort step
+		// below reads, so both branches have to keep hold of it.
+		var sessionResult json.RawMessage
 
 		if opts.ResumeSessionID != "" {
 			// Per ACP Session Setup, session/resume accepts mcpServers and
@@ -302,6 +315,7 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 				}
 				return
 			}
+			sessionResult = result
 			var changed bool
 			sessionID, changed = resolveResumedSessionID(opts.ResumeSessionID, result)
 			if changed {
@@ -321,6 +335,7 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
 				return
 			}
+			sessionResult = result
 			sessionID = extractACPSessionID(result)
 			if sessionID == "" {
 				finalStatus = "failed"
@@ -350,7 +365,9 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			}); err != nil {
 				b.cfg.Logger.Warn("reasonix set_session_model failed", "error", err, "requested_model", opts.Model)
 				finalStatus, finalError = reasonixRequestFailure(runCtx, timeout, fmt.Sprintf("reasonix could not switch to model %q: %v", opts.Model, err))
-				if finalStatus == "failed" && opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
+				if setupFailureWithholdsSessionID(opts) {
+					sessionID = ""
+				} else if finalStatus == "failed" && isACPSessionNotFound(err) {
 					// On a resumed session with a model override, the dead
 					// session surfaces here instead of at session/prompt.
 					// Same fix as the prompt path below: clear the id so
@@ -374,14 +391,30 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			b.cfg.Logger.Info("reasonix session model set", "model", opts.Model)
 		}
 
+		// 3b. Apply a persisted thinking override through whichever effort
+		// option this session advertises. Unlike set_model above this must NOT
+		// fail the task: an effort we could not apply still runs the prompt at
+		// the runtime's own default, which is a degraded result rather than a
+		// wrong one. The helper logs what actually took effect.
+		//
+		// sessionResult stops describing the live session once set_model runs
+		// above, because reasonix derives the effort catalog from the current
+		// model and returns nothing from set_model. Say so, so the helper
+		// trusts the runtime's answer over a stale advertised list.
+		applyACPEffortOption(runCtx, c.request, "reasonix", b.cfg.Logger,
+			sessionID, sessionResult, opts.ThinkingLevel, opts.Model == "")
+
 		// 4. Send the prompt and wait for PromptResponse. Reasonix loads
 		// AGENTS.md from cwd, so the daemon deliberately does not duplicate the
 		// runtime brief in this user message.
 		streamingCurrentTurn.Store(true)
+		// Let the daemon pin the resume pointer while the turn is in flight.
+		// Send it only after setup succeeds, so a failed setup leaves no pinned session.
+		trySend(msgCh, Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 		_, err = c.request(runCtx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
 			"prompt": []map[string]any{
-				{"type": "text", "text": prompt},
+				{"type": "text", "text": prompt + mcpDropNotice},
 			},
 		})
 		if err != nil {
@@ -405,21 +438,12 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		} else {
 			select {
 			case pr := <-promptDone:
-				switch pr.stopReason {
-				case "end_turn":
-				case "cancelled":
+				promptStopReason = pr.stopReason
+				if pr.stopReason == "cancelled" {
 					finalStatus = "aborted"
 					finalError = "reasonix cancelled the prompt"
-				case "error":
-					finalStatus = "failed"
-					finalError = "reasonix ended the prompt with stopReason=error"
-				default:
-					finalStatus = "failed"
-					finalError = fmt.Sprintf("reasonix returned unsupported stopReason %q", pr.stopReason)
 				}
-				promptUsageMu.Lock()
-				promptUsage = pr.usage
-				promptUsageMu.Unlock()
+				c.mergeUsage(pr.usage)
 			default:
 				finalStatus = "failed"
 				finalError = "reasonix returned no prompt completion result"
@@ -450,6 +474,9 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 		// deliverable, so a give-up turn that lands before a tool call
 		// stays visible.
 		finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, providerErrorOutput, providerErr)
+		// session/prompt also answers successfully for a refused or capped turn;
+		// fail it here unless a more specific check above already explained it.
+		finalStatus, finalError = failACPRunOnStopReason("reasonix", finalStatus, finalError, promptStopReason)
 		if question, ok := blockedQuestion.Load().(string); ok && question != "" {
 			switch finalStatus {
 			case "completed", "failed":
@@ -458,15 +485,7 @@ func (b *reasonixBackend) Execute(ctx context.Context, prompt string, opts ExecO
 			}
 		}
 
-		c.usageMu.Lock()
-		u := c.usage
-		c.usageMu.Unlock()
-		promptUsageMu.Lock()
-		standardPromptUsage := promptUsage
-		promptUsageMu.Unlock()
-		if reasonixUsagePresent(standardPromptUsage) {
-			u = standardPromptUsage
-		}
+		u := c.accumulatedUsage()
 		statusSnapshot, statusModel := statusUsage.snapshot()
 		if !reasonixUsagePresent(u) {
 			u = statusSnapshot

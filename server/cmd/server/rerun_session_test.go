@@ -11,6 +11,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -72,8 +73,8 @@ func setupRerunTestFixture(t *testing.T) (string, string, string) {
 func cleanupRerunFixture(t *testing.T, issueID string) {
 	t.Helper()
 	ctx := context.Background()
-	testPool.Exec(ctx, `DELETE FROM agent_task_queue WHERE issue_id = $1`, issueID)
-	testPool.Exec(ctx, `DELETE FROM issue WHERE id = $1`, issueID)
+	testPool.Exec(ctx, testutil.DeleteTasksWhere(`issue_id = $1`), issueID)
+	testPool.Exec(ctx, testutil.DeleteIssueByID, issueID)
 }
 
 // TestGetLastTaskSessionExcludesPoisonedFailures asserts that the
@@ -243,6 +244,76 @@ func TestGetLastTaskSessionKeepsToolEmptinessError(t *testing.T) {
 	}
 	if !prior.SessionID.Valid || prior.SessionID.String != "HEALTHY-SESSION" {
 		t.Fatalf("a tool emptiness error must not retire the session, got %+v", prior.SessionID)
+	}
+}
+
+// TestGetLastTaskSessionExcludesAuthResolutionFailure is the SQL half of the
+// auth-resolution resume fix: a provider that cannot resolve its own
+// authentication method (no api_key / auth_token / header) fails deterministically
+// on resume, so the (agent_id, issue_id) lookup must not hand the same dead
+// session to the next task. The row carries agent_error.unknown — what every
+// daemon version writes for this text — so only the ILIKE guard drops it, which
+// is what un-wedges an issue stuck before the fix deployed without a daemon
+// upgrade.
+func TestGetLastTaskSessionExcludesAuthResolutionFailure(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	issueID, agentID, runtimeID := setupRerunTestFixture(t)
+	t.Cleanup(func() { cleanupRerunFixture(t, issueID) })
+
+	ctx := context.Background()
+
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at, completed_at, session_id, work_dir, failure_reason, error)
+		VALUES ($1, $2, $3, 'failed', 0, now() - interval '1 minute', now() - interval '1 minute', 'POISONED-AUTH', '/tmp/poisoned', 'agent_error.unknown',
+		        'hermes provider error: "Could not resolve authentication method. Expected either api_key or auth_token to be set. Or for one of the X-Api-Key or Authorization headers to be explicitly omitted"')
+	`, agentID, runtimeID, issueID); err != nil {
+		t.Fatalf("insert poisoned task: %v", err)
+	}
+
+	queries := db.New(testPool)
+	prior, err := queries.GetLastTaskSession(ctx, db.GetLastTaskSessionParams{
+		AgentID: pgtype.UUID{Bytes: parseUUIDBytes(agentID), Valid: true},
+		IssueID: pgtype.UUID{Bytes: parseUUIDBytes(issueID), Valid: true},
+	})
+	requireSessionExcluded(t, prior.SessionID, err)
+}
+
+// TestGetLastTaskSessionKeepsSessionOnAuthAdjacentError is the narrowness half:
+// the ILIKE guard must match the exact provider phrase, not any error that
+// merely talks about authentication. A false positive silently drops
+// conversation context on every follow-up, which is worse than the bug it
+// guards against.
+func TestGetLastTaskSessionKeepsSessionOnAuthAdjacentError(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	issueID, agentID, runtimeID := setupRerunTestFixture(t)
+	t.Cleanup(func() { cleanupRerunFixture(t, issueID) })
+
+	ctx := context.Background()
+
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at, completed_at, session_id, work_dir, failure_reason, error)
+		VALUES ($1, $2, $3, 'failed', 0, now() - interval '1 minute', now() - interval '1 minute', 'HEALTHY-AUTH', '/tmp/healthy', 'agent_error.unknown',
+		        'hermes provider error: could not resolve an authentication method for this model')
+	`, agentID, runtimeID, issueID); err != nil {
+		t.Fatalf("insert task: %v", err)
+	}
+
+	queries := db.New(testPool)
+	prior, err := queries.GetLastTaskSession(ctx, db.GetLastTaskSessionParams{
+		AgentID: pgtype.UUID{Bytes: parseUUIDBytes(agentID), Valid: true},
+		IssueID: pgtype.UUID{Bytes: parseUUIDBytes(issueID), Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("GetLastTaskSession failed: %v", err)
+	}
+	if !prior.SessionID.Valid || prior.SessionID.String != "HEALTHY-AUTH" {
+		t.Fatalf("an auth-adjacent but non-matching error must not retire the session, got %+v", prior.SessionID)
 	}
 }
 
@@ -514,8 +585,10 @@ func TestCreateRetryTaskFreshensCodexSemanticInactivity(t *testing.T) {
 	if child.SessionID.Valid {
 		t.Fatalf("expected retry child to drop poisoned session_id, got %q", child.SessionID.String)
 	}
-	if child.WorkDir.Valid {
-		t.Fatalf("expected retry child to drop poisoned work_dir, got %q", child.WorkDir.String)
+	// A poisoned conversation does not poison the workdir (MUL-7034): the
+	// child keeps the parent's work_dir for the claim to hand back.
+	if !child.WorkDir.Valid || child.WorkDir.String != "/tmp/codex-stuck" {
+		t.Fatalf("expected retry child to inherit parent work_dir /tmp/codex-stuck, got %+v", child.WorkDir)
 	}
 	if !child.ForceFreshSession {
 		t.Fatal("expected retry child to force a fresh session")
@@ -677,7 +750,7 @@ func TestRerunIssueSetsForceFreshSession(t *testing.T) {
 	bus := events.New()
 	taskService := service.NewTaskService(queries, nil, hub, bus)
 
-	task, err := taskService.RerunIssue(ctx, pgtype.UUID{Bytes: parseUUIDBytes(issueID), Valid: true}, pgtype.UUID{}, pgtype.UUID{}, pgtype.UUID{}, nil)
+	task, err := taskService.RerunIssue(ctx, pgtype.UUID{Bytes: parseUUIDBytes(issueID), Valid: true}, pgtype.UUID{}, pgtype.UUID{}, pgtype.UUID{}, false, nil)
 	if err != nil {
 		t.Fatalf("RerunIssue failed: %v", err)
 	}
@@ -724,8 +797,8 @@ func TestRerunIssueTargetsSourceTaskAgent(t *testing.T) {
 		t.Fatalf("create secondary agent: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(ctx, `DELETE FROM agent_task_queue WHERE agent_id = $1`, secondaryAgentID)
-		testPool.Exec(ctx, `DELETE FROM agent WHERE id = $1`, secondaryAgentID)
+		testPool.Exec(ctx, testutil.DeleteTasksWhere(`agent_id = $1`), secondaryAgentID)
+		testPool.Exec(ctx, testutil.DeleteAgentByID, secondaryAgentID)
 	})
 
 	// Insert a failed past task on this issue under the secondary agent —
@@ -753,6 +826,7 @@ func TestRerunIssueTargetsSourceTaskAgent(t *testing.T) {
 		pgtype.UUID{Bytes: parseUUIDBytes(sourceTaskID), Valid: true},
 		pgtype.UUID{},
 		pgtype.UUID{},
+		false,
 		nil,
 	)
 	if err != nil {
@@ -826,6 +900,7 @@ func TestRerunIssueRejectsCrossIssueTask(t *testing.T) {
 		pgtype.UUID{Bytes: parseUUIDBytes(crossTaskID), Valid: true},
 		pgtype.UUID{},
 		pgtype.UUID{},
+		false,
 		nil,
 	)
 	if err == nil {
@@ -891,6 +966,7 @@ func TestRerunIssueInheritsTriggerCommentFromSourceTask(t *testing.T) {
 		pgtype.UUID{Bytes: parseUUIDBytes(sourceTaskID), Valid: true},
 		pgtype.UUID{},
 		pgtype.UUID{},
+		false,
 		nil,
 	)
 	if err != nil {

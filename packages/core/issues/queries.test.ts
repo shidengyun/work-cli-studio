@@ -1,34 +1,62 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// @vitest-environment node
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 
 import { setApiInstance } from "../api";
-import type { ApiClient } from "../api/client";
+import { ApiError, type ApiClient } from "../api/client";
+import { createQueryClient } from "../query-client";
 import type {
   Issue,
+  IssueEnvironment,
+  IssueEnvironmentActionRecord,
+  IssueEnvironmentsResponse,
   IssueTableRowsRequest,
   IssueTableRowsResponse,
+  ListIssuesCache,
   ListIssuesParams,
   ListIssuesResponse,
-  SearchIssuesResponse,
 } from "../types";
+import { pruneDeletedIssueFromListCaches } from "./delete-cache";
 import {
   CHILDREN_BY_PARENTS_CHUNK_SIZE,
-  ISSUE_FLAT_PAGE_SIZE,
+  ISSUE_PAGE_SIZE,
   PROJECT_GANTT_MAX_ISSUES,
   PROJECT_GANTT_PAGE_LIMIT,
   childrenByParentsOptions,
   childIssuesOptions,
-  compareIssuesForSort,
-  issueFlatExportOptions,
-  issueFlatListOptions,
+  issueDuplicatesOptions,
+  fetchIssueByRef,
+  flattenIssueBuckets,
+  issueEnvironmentsOptions,
   issueIdentifierOptions,
   issueKeys,
+  issueListOptions,
   issueTableRowPageOptions,
+  issueTasksOptions,
+  issueTimelineOptions,
+  prefetchIssuePage,
   projectGanttIssuesOptions,
+  sidebarIssuesOptions,
+  sourceContextPreviewOptions,
 } from "./queries";
+import { onIssueUpdated } from "./ws-updaters";
 
 const WS_ID = "ws-1";
 const PROJECT_ID = "project-1";
+
+describe("sourceContextPreviewOptions", () => {
+  it("isolates preview cache entries by workspace", () => {
+    expect(sourceContextPreviewOptions("ws-1", "comment-1").queryKey).toEqual([
+      "source-context",
+      "preview",
+      "ws-1",
+      "comment-1",
+    ]);
+    expect(sourceContextPreviewOptions("ws-2", "comment-1").queryKey).not.toEqual(
+      sourceContextPreviewOptions("ws-1", "comment-1").queryKey,
+    );
+  });
+});
 
 function makeIssue(idx: number, overrides: Partial<Issue> = {}): Issue {
   return {
@@ -76,42 +104,148 @@ function installFakeChildApi(
   setApiInstance({ listChildIssues } as unknown as ApiClient);
 }
 
-function installFakeSearchApi(
-  searchIssues: (params: { q: string }) => Promise<SearchIssuesResponse>,
+function installFakeIssueApi(
+  getIssue: (id: string, options?: { signal?: AbortSignal }) => Promise<Issue>,
 ) {
-  setApiInstance({ searchIssues } as unknown as ApiClient);
-}
-
-function makeSearchResult(idx: number, identifier: string) {
-  return { ...makeIssue(idx), identifier, match_source: "title" as const };
+  setApiInstance({ getIssue } as unknown as ApiClient);
 }
 
 describe("childIssuesOptions", () => {
-  it("refetches a cached snapshot when the parent issue is opened again", async () => {
+  it("reuses the list when the parent is opened again and refetches it once invalidated", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
     const parentId = "parent-1";
     const oldChild = makeIssue(1, { parent_issue_id: parentId });
     const newChild = makeIssue(2, { parent_issue_id: parentId });
-    const listChildIssues = vi.fn().mockResolvedValue({
-      issues: [oldChild, newChild],
-    });
+    const listChildIssues = vi.fn().mockResolvedValue({ issues: [oldChild] });
     installFakeChildApi(listChildIssues);
-    qc.setQueryData(issueKeys.children(WS_ID, parentId), [oldChild]);
+    const open = () => {
+      const observer = new QueryObserver(qc, childIssuesOptions(WS_ID, parentId));
+      return { observer, close: observer.subscribe(() => {}) };
+    };
 
-    const observer = new QueryObserver(
-      qc,
-      childIssuesOptions(WS_ID, parentId),
-    );
-    const unsubscribe = observer.subscribe(() => {});
+    const first = open();
+    await vi.waitFor(() => expect(first.observer.getCurrentResult().data).toEqual([oldChild]));
+    first.close();
 
+    const second = open();
+    expect(second.observer.getCurrentResult()).toMatchObject({ data: [oldChild], isFetching: false, isStale: false });
+    expect(listChildIssues).toHaveBeenCalledTimes(1);
+    second.close();
+
+    listChildIssues.mockResolvedValue({ issues: [oldChild, newChild] });
+    await qc.invalidateQueries({ queryKey: issueKeys.all(WS_ID) });
+    expect(listChildIssues).toHaveBeenCalledTimes(1);
+
+    const third = open();
+    await vi.waitFor(() => expect(third.observer.getCurrentResult().data).toEqual([oldChild, newChild]));
+    expect(listChildIssues).toHaveBeenCalledTimes(2);
+
+    third.close();
+    qc.clear();
+  });
+
+  it("does not refetch or flip isFetching when a secondary observer mounts alongside a live observer (MUL-11438)", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const parentId = "parent-1";
+    const listChildIssues = vi.fn().mockResolvedValue({ issues: [] });
+    installFakeChildApi(listChildIssues);
+
+    // First active observer (e.g. IssueDetail) fetches once on mount.
+    const primary = new QueryObserver(qc, childIssuesOptions(WS_ID, parentId));
+    const unsubPrimary = primary.subscribe(() => {});
     await vi.waitFor(() => {
-      expect(listChildIssues).toHaveBeenCalledWith(parentId);
-      expect(observer.getCurrentResult().data).toEqual([oldChild, newChild]);
+      expect(listChildIssues).toHaveBeenCalledTimes(1);
+      expect(primary.getCurrentResult().isFetching).toBe(false);
     });
 
-    unsubscribe();
+    // Secondary observer (e.g. header ⋯ menu) mounts while primary is live:
+    // must reuse the live result without firing a second request or flipping isFetching.
+    const secondary = new QueryObserver(qc, childIssuesOptions(WS_ID, parentId));
+    const unsubSecondary = secondary.subscribe(() => {});
+    expect(listChildIssues).toHaveBeenCalledTimes(1);
+    expect(primary.getCurrentResult().isFetching).toBe(false);
+    expect(secondary.getCurrentResult().isFetching).toBe(false);
+
+    unsubSecondary();
+    unsubPrimary();
+    qc.clear();
+  });
+
+  it("retries when a secondary observer mounts after a failed background refresh (MUL-11438)", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    const parentId = "parent-1";
+    const newChild = makeIssue(1, { parent_issue_id: parentId });
+    const listChildIssues = vi
+      .fn()
+      .mockResolvedValueOnce({ issues: [] })
+      .mockRejectedValueOnce(new Error("503 Service Unavailable"))
+      .mockResolvedValueOnce({ issues: [newChild] });
+    installFakeChildApi(listChildIssues);
+
+    // Primary observer loads initial empty list.
+    const primary = new QueryObserver(qc, childIssuesOptions(WS_ID, parentId));
+    const unsubPrimary = primary.subscribe(() => {});
+    await vi.waitFor(() => {
+      expect(listChildIssues).toHaveBeenCalledTimes(1);
+      expect(primary.getCurrentResult().data).toEqual([]);
+    });
+
+    // Background refresh fails with 503, leaving cached data invalidated/errored.
+    await qc.invalidateQueries({ queryKey: issueKeys.children(WS_ID, parentId) });
+    await vi.waitFor(() => {
+      expect(listChildIssues).toHaveBeenCalledTimes(2);
+      expect(primary.getCurrentResult().isError).toBe(true);
+    });
+
+    // Reopening a secondary observer (e.g. header ⋯ menu) retries and heals the list.
+    const secondary = new QueryObserver(qc, childIssuesOptions(WS_ID, parentId));
+    const unsubSecondary = secondary.subscribe(() => {});
+    await vi.waitFor(() => {
+      expect(listChildIssues).toHaveBeenCalledTimes(3);
+      expect(primary.getCurrentResult().data).toEqual([newChild]);
+      expect(secondary.getCurrentResult().data).toEqual([newChild]);
+      expect(secondary.getCurrentResult().isError).toBe(false);
+    });
+
+    unsubSecondary();
+    unsubPrimary();
+    qc.clear();
+  });
+});
+
+describe("issueDuplicatesOptions", () => {
+  it("reuses the cached relation on remount and refetches only once invalidated", async () => {
+    const qc = createQueryClient();
+    const listIssueDuplicates = vi.fn().mockResolvedValue({ duplicate_of: null, duplicates: [] });
+    setApiInstance({ listIssueDuplicates } as unknown as ApiClient);
+    const open = () => new QueryObserver(qc, issueDuplicatesOptions(WS_ID, "issue-1")).subscribe(() => {});
+    const settled = () =>
+      vi.waitFor(() => expect(qc.isFetching({ queryKey: issueKeys.duplicates(WS_ID, "issue-1") })).toBe(0));
+
+    const closeFirstVisit = open();
+    await settled();
+    closeFirstVisit();
+    // Switching back to an issue, and the sidebar mounting beside the page.
+    const closePage = open();
+    const closeSidebar = open();
+    await settled();
+    expect(listIssueDuplicates).toHaveBeenCalledTimes(1);
+    closeSidebar();
+    closePage();
+
+    // A workspace switch or reconnect invalidates while nothing is mounted.
+    await qc.invalidateQueries({ queryKey: issueKeys.all(WS_ID) });
+    expect(listIssueDuplicates).toHaveBeenCalledTimes(1);
+    const close = open();
+    await vi.waitFor(() => expect(listIssueDuplicates).toHaveBeenCalledTimes(2));
+
+    close();
     qc.clear();
   });
 });
@@ -308,6 +442,84 @@ describe("issueTableRowPageOptions", () => {
   });
 });
 
+describe("issueListOptions", () => {
+  const todoIssue = makeIssue(1, { status: "todo", status_category: "unstarted" });
+  const startedIssue = makeIssue(2, { status: "in_progress", status_category: "started" });
+  const doneIssue = makeIssue(3, { status: "done", status_category: "done" });
+  // A custom status the server did not resolve to a category.
+  const customIssue = makeIssue(4, { status: "qa" });
+
+  let qc: QueryClient;
+  let listIssues: Mock<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>;
+
+  beforeEach(() => {
+    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Like the real client, the fake ignores `status_category`: every call
+    // returns the same first page.
+    listIssues = vi.fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>().mockResolvedValue({
+      issues: [todoIssue, startedIssue, doneIssue, customIssue],
+      total: 120,
+    });
+    installFakeApi(listIssues);
+  });
+
+  afterEach(() => {
+    qc.clear();
+  });
+
+  async function fetchList() {
+    const options = issueListOptions(WS_ID);
+    await qc.fetchQuery(options);
+    return () => qc.getQueryData<ListIssuesCache>(options.queryKey)!;
+  }
+
+  it("sends one list request per fetch", async () => {
+    await fetchList();
+
+    expect(listIssues).toHaveBeenCalledTimes(1);
+    expect(listIssues).toHaveBeenCalledWith({ limit: ISSUE_PAGE_SIZE, offset: 0 });
+  });
+
+  it("puts each issue in its own category's bucket only", async () => {
+    const cache = (await fetchList())();
+
+    expect(cache.byStatus).toEqual({
+      unstarted: { issues: [todoIssue, customIssue], total: 2 },
+      started: { issues: [startedIssue], total: 1 },
+      done: { issues: [doneIssue], total: 1 },
+      closed: { issues: [], total: 0 },
+    });
+    expect(flattenIssueBuckets(cache).map((issue) => issue.id)).toEqual([
+      todoIssue.id,
+      customIssue.id,
+      startedIssue.id,
+      doneIssue.id,
+    ]);
+  });
+
+  it("drops a deleted issue from every bucket", async () => {
+    const readCache = await fetchList();
+
+    pruneDeletedIssueFromListCaches(qc, WS_ID, todoIssue.id);
+
+    expect(flattenIssueBuckets(readCache()).map((issue) => issue.id)).not.toContain(todoIssue.id);
+  });
+
+  it("keeps only the updated copy of an issue moved to done", async () => {
+    const readCache = await fetchList();
+
+    onIssueUpdated(
+      qc,
+      WS_ID,
+      { id: todoIssue.id, status: "done", status_category: "done" },
+      { statusChanged: true },
+    );
+
+    const copies = flattenIssueBuckets(readCache()).filter((issue) => issue.id === todoIssue.id);
+    expect(copies).toEqual([{ ...todoIssue, status: "done", status_category: "done" }]);
+  });
+});
+
 describe("projectGanttIssuesOptions", () => {
   let qc: QueryClient;
 
@@ -371,6 +583,26 @@ describe("projectGanttIssuesOptions", () => {
     expect(data).toHaveLength(total);
   });
 
+  it("loads every page when the server caps the page size at 100 (#9572)", async () => {
+    // The server clamps `limit` to 100 regardless of what the client asks for.
+    const SERVER_PAGE_CAP = 100;
+    const total = 334;
+    const all = Array.from({ length: total }, (_, i) => makeIssue(i));
+    const listIssues = vi
+      .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
+      .mockImplementation(async (params) => {
+        const offset = params?.offset ?? 0;
+        const limit = Math.min(params?.limit ?? SERVER_PAGE_CAP, SERVER_PAGE_CAP);
+        return { issues: all.slice(offset, offset + limit), total };
+      });
+    installFakeApi(listIssues);
+
+    const data = await qc.fetchQuery(projectGanttIssuesOptions(WS_ID, PROJECT_ID));
+
+    expect(data).toHaveLength(total);
+    expect(listIssues.mock.calls.map(([p]) => p?.offset)).toEqual([0, 100, 200, 300]);
+  });
+
   it("stops looping when the server reports a smaller-than-limit page (safety net for total drift)", async () => {
     // Server says `total` is huge but only ever returns short pages — the
     // loop must terminate on the first short page to avoid an infinite fetch.
@@ -392,236 +624,37 @@ describe("projectGanttIssuesOptions", () => {
     const options = projectGanttIssuesOptions(WS_ID, PROJECT_ID);
     expect(options.queryKey).toEqual(issueKeys.projectGantt(WS_ID, PROJECT_ID));
   });
-});
 
-describe("flat issue table queries", () => {
-  let qc: QueryClient;
-
-  beforeEach(() => {
-    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  });
-
-  afterEach(() => {
-    qc.clear();
-    vi.restoreAllMocks();
-  });
-
-  it("loads one offset page for the interactive table window", async () => {
+  it("threads the assignee-type tab into the request and the cache key", async () => {
     const listIssues = vi
       .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
       .mockResolvedValue({ issues: [makeIssue(1)], total: 1 });
     installFakeApi(listIssues);
 
-    const data = await qc.fetchInfiniteQuery(
-      issueFlatListOptions(
-        WS_ID,
-        "project:project-1",
-        {
-          project_id: PROJECT_ID,
-          q: "release train",
-          statuses: ["todo", "in_progress"],
-          priorities: ["high"],
-          assignee_filters: [{ type: "member", id: "member-1" }],
-          include_no_assignee: true,
-          creator_filters: [{ type: "agent", id: "agent-1" }],
-          project_ids: ["project-2"],
-          include_no_project: true,
-          label_ids: ["label-1"],
-          top_level_only: true,
-        },
-        undefined,
-        { sort_by: "updated_at", sort_direction: "desc" },
-      ),
-    );
-
-    expect(data.pages).toHaveLength(1);
-    expect(data.pages[0]?.issues.map((issue) => issue.id)).toEqual([
-      "issue-1",
+    const agentsTab = projectGanttIssuesOptions(WS_ID, PROJECT_ID, [
+      "agent",
+      "squad",
     ]);
-    expect(listIssues).toHaveBeenCalledWith({
-      project_id: PROJECT_ID,
-      q: "release train",
-      statuses: ["todo", "in_progress"],
-      priorities: ["high"],
-      assignee_filters: [{ type: "member", id: "member-1" }],
-      include_no_assignee: true,
-      creator_filters: [{ type: "agent", id: "agent-1" }],
-      project_ids: ["project-2"],
-      include_no_project: true,
-      label_ids: ["label-1"],
-      top_level_only: true,
-      sort_by: "updated_at",
-      sort_direction: "desc",
-      limit: ISSUE_FLAT_PAGE_SIZE,
-      offset: 0,
-    });
-  });
+    await qc.fetchQuery(agentsTab);
 
-  it("walks every page only for an explicit full CSV export", async () => {
-    const first = Array.from({ length: ISSUE_FLAT_PAGE_SIZE }, (_, index) =>
-      makeIssue(index + 1),
+    expect(listIssues).toHaveBeenCalledWith(
+      expect.objectContaining({
+        project_id: PROJECT_ID,
+        scheduled: true,
+        assignee_types: ["agent", "squad"],
+      }),
     );
-    const second = [makeIssue(101), makeIssue(102), makeIssue(103)];
-    const listIssues = vi
+    // Distinct tabs must not share a cache entry.
+    expect(agentsTab.queryKey).not.toEqual(
+      projectGanttIssuesOptions(WS_ID, PROJECT_ID).queryKey,
+    );
+    // The unrestricted tab never sends the param.
+    const unrestricted = vi
       .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
-      .mockImplementation(async (params) => ({
-        issues: (params?.offset ?? 0) === 0 ? first : second,
-        total: 103,
-      }));
-    installFakeApi(listIssues);
-
-    const issues = await qc.fetchQuery(
-      issueFlatExportOptions(
-        WS_ID,
-        "project:project-1",
-        { project_id: PROJECT_ID },
-        undefined,
-        { sort_by: "status", sort_direction: "asc" },
-      ),
-    );
-
-    expect(issues).toHaveLength(103);
-    expect(listIssues).toHaveBeenCalledTimes(2);
-    expect(listIssues.mock.calls.map(([params]) => params?.offset)).toEqual([
-      0,
-      ISSUE_FLAT_PAGE_SIZE,
-    ]);
-  });
-
-  it("does not silently truncate exports above ten thousand issues", async () => {
-    const total = 10_001;
-    const listIssues = vi
-      .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
-      .mockImplementation(async (params) => {
-        const offset = params?.offset ?? 0;
-        const count = Math.min(ISSUE_FLAT_PAGE_SIZE, total - offset);
-        return {
-          issues: Array.from({ length: count }, (_, index) =>
-            makeIssue(offset + index + 1),
-          ),
-          total,
-        };
-      });
-    installFakeApi(listIssues);
-
-    const issues = await qc.fetchQuery(
-      issueFlatExportOptions(WS_ID, "workspace:all", {}, undefined),
-    );
-
-    expect(issues).toHaveLength(total);
-    expect(listIssues).toHaveBeenCalledTimes(101);
-    expect(listIssues.mock.calls.at(-1)?.[0]?.offset).toBe(10_000);
-  });
-
-  it("keeps paging when the server returns fewer rows than requested", async () => {
-    const total = 101;
-    const serverPageSize = 40;
-    const listIssues = vi
-      .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
-      .mockImplementation(async (params) => {
-        const offset = params?.offset ?? 0;
-        const count = Math.min(serverPageSize, total - offset);
-        return {
-          issues: Array.from({ length: count }, (_, index) =>
-            makeIssue(offset + index + 1),
-          ),
-          total,
-        };
-      });
-    installFakeApi(listIssues);
-
-    const issues = await qc.fetchQuery(
-      issueFlatExportOptions(WS_ID, "workspace:all", {}, undefined),
-    );
-
-    expect(issues).toHaveLength(total);
-    expect(listIssues.mock.calls.map(([params]) => params?.offset)).toEqual([
-      0, 40, 80,
-    ]);
-  });
-
-  it("fails explicitly if the export endpoint stops advancing offsets", async () => {
-    const page = Array.from({ length: ISSUE_FLAT_PAGE_SIZE }, (_, index) =>
-      makeIssue(index + 1),
-    );
-    const listIssues = vi
-      .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
-      .mockResolvedValue({ issues: page, total: ISSUE_FLAT_PAGE_SIZE * 2 });
-    installFakeApi(listIssues);
-
-    await expect(
-      qc.fetchQuery(
-        issueFlatExportOptions(WS_ID, "workspace:all", {}, undefined),
-      ),
-    ).rejects.toThrow("Issue export pagination did not advance");
-    expect(listIssues).toHaveBeenCalledTimes(2);
-  });
-
-  it("deduplicates the three My Issues relations and restores global sort order", async () => {
-    const shared = makeIssue(1, { status: "done" });
-    const backlog = makeIssue(2, { status: "backlog" });
-    const todo = makeIssue(3, { status: "todo" });
-    const listIssues = vi
-      .fn<(params?: ListIssuesParams) => Promise<ListIssuesResponse>>()
-      .mockImplementation(async (params) => {
-        if (params?.assignee_id) {
-          return { issues: [shared], total: 1 };
-        }
-        if (params?.creator_id) {
-          return { issues: [backlog, shared], total: 2 };
-        }
-        return { issues: [todo], total: 1 };
-      });
-    installFakeApi(listIssues);
-
-    const issues = await qc.fetchQuery(
-      issueFlatExportOptions(
-        WS_ID,
-        "all",
-        {},
-        "user-1",
-        { sort_by: "status", sort_direction: "asc" },
-      ),
-    );
-
-    expect(issues.map((issue) => issue.id)).toEqual([
-      backlog.id,
-      todo.id,
-      shared.id,
-    ]);
-    expect(listIssues).toHaveBeenCalledTimes(3);
-  });
-});
-
-describe("compareIssuesForSort tie-break", () => {
-  it("orders equal sort values by created_at DESC then id DESC (server ORDER BY parity)", () => {
-    // Same status AND same created_at — only the id disambiguates. Without a
-    // unique final key the relative order would depend on input order, which
-    // is exactly the instability that duplicates/drops rows at page
-    // boundaries server-side.
-    const first = makeIssue(1, { created_at: "2025-01-01T00:00:00Z" });
-    const second = makeIssue(2, { created_at: "2025-01-01T00:00:00Z" });
-    const sort = { sort_by: "status", sort_direction: "asc" } as const;
-
-    expect(
-      [first, second].sort((a, b) => compareIssuesForSort(a, b, sort)).map((i) => i.id),
-    ).toEqual(["issue-2", "issue-1"]);
-    expect(
-      [second, first].sort((a, b) => compareIssuesForSort(a, b, sort)).map((i) => i.id),
-    ).toEqual(["issue-2", "issue-1"]);
-  });
-
-  it("applies the id tie-break to created_at sorts as well", () => {
-    const first = makeIssue(1, { created_at: "2025-01-01T00:00:00Z" });
-    const second = makeIssue(2, { created_at: "2025-01-01T00:00:00Z" });
-    const sort = { sort_by: "created_at", sort_direction: "desc" } as const;
-
-    expect(
-      [first, second].sort((a, b) => compareIssuesForSort(a, b, sort)).map((i) => i.id),
-    ).toEqual(["issue-2", "issue-1"]);
-    expect(
-      [second, first].sort((a, b) => compareIssuesForSort(a, b, sort)).map((i) => i.id),
-    ).toEqual(["issue-2", "issue-1"]);
+      .mockResolvedValue({ issues: [], total: 0 });
+    installFakeApi(unrestricted);
+    await qc.fetchQuery(projectGanttIssuesOptions(WS_ID, PROJECT_ID));
+    expect(unrestricted.mock.calls[0]![0]).not.toHaveProperty("assignee_types");
   });
 });
 
@@ -712,48 +745,112 @@ describe("issueIdentifierOptions", () => {
     vi.restoreAllMocks();
   });
 
-  it("returns the issue whose identifier exactly matches the query", async () => {
-    const searchIssues = vi
-      .fn<(params: { q: string }) => Promise<SearchIssuesResponse>>()
-      .mockResolvedValue({
-        issues: [makeSearchResult(7, "MUL-7")],
-        total: 1,
-      });
-    installFakeSearchApi(searchIssues);
+  it("resolves the identifier through the exact-lookup endpoint, not search", async () => {
+    const getIssue = vi
+      .fn<(id: string, options?: { signal?: AbortSignal }) => Promise<Issue>>()
+      .mockResolvedValue(makeIssue(7));
+    installFakeIssueApi(getIssue);
 
     const data = await qc.fetchQuery(issueIdentifierOptions(WS_ID, "MUL-7"));
 
     expect(data?.id).toBe("issue-7");
-    expect(searchIssues).toHaveBeenCalledWith(
-      expect.objectContaining({ q: "MUL-7" }),
-    );
+    expect(getIssue).toHaveBeenCalledTimes(1);
+    expect(getIssue.mock.calls[0]?.[0]).toBe("MUL-7");
   });
 
-  it("returns null when no result's identifier matches (wrong prefix / number-only hit)", async () => {
-    // Backend number-match returns MUL-7 for a TES-7 query; exact filter rejects it.
-    const searchIssues = vi
-      .fn<(params: { q: string }) => Promise<SearchIssuesResponse>>()
-      .mockResolvedValue({
-        issues: [makeSearchResult(7, "MUL-7")],
-        total: 1,
-      });
-    installFakeSearchApi(searchIssues);
+  it("caches the issue under its UUID, where its chip reads it", async () => {
+    installFakeIssueApi(vi.fn().mockResolvedValue(makeIssue(7)));
+    await qc.fetchQuery(issueIdentifierOptions(WS_ID, "MUL-7"));
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, "issue-7"))).toMatchObject({ id: "issue-7" });
+  });
+
+  // A link refreshes the entry instead: see fetchIssueByRef.
+  it("keeps detail invalidated when resolving a mention", async () => {
+    const key = issueKeys.detail(WS_ID, "issue-7");
+    qc.setQueryData(key, { ...makeIssue(7), title: "Old" });
+    await qc.invalidateQueries({ queryKey: key });
+    installFakeIssueApi(vi.fn().mockResolvedValue(makeIssue(7)));
+    await qc.fetchQuery(issueIdentifierOptions(WS_ID, "MUL-7"));
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+    const detail = await qc.fetchQuery({ queryKey: key, staleTime: Infinity, queryFn: async () => makeIssue(7) });
+    expect(detail).toEqual(makeIssue(7));
+  });
+
+  it("keeps a newer issue already cached under its UUID", async () => {
+    qc.setQueryData(issueKeys.detail(WS_ID, "issue-7"), { ...makeIssue(7), title: "Renamed" });
+    installFakeIssueApi(vi.fn().mockResolvedValue(makeIssue(7)));
+    await qc.fetchQuery(issueIdentifierOptions(WS_ID, "MUL-7"));
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, "issue-7"))).toMatchObject({ title: "Renamed" });
+  });
+
+  it("returns null on 404 (unknown number or wrong workspace prefix)", async () => {
+    // The server enforces the prefix now: TES-7 in a MUL workspace 404s.
+    const getIssue = vi
+      .fn<(id: string) => Promise<Issue>>()
+      .mockRejectedValue(new ApiError("issue not found", 404, "Not Found"));
+    installFakeIssueApi(getIssue);
 
     const data = await qc.fetchQuery(issueIdentifierOptions(WS_ID, "TES-7"));
 
     expect(data).toBeNull();
   });
 
-  it("returns null on an empty (or malformed→empty) search response", async () => {
-    const searchIssues = vi
-      .fn<(params: { q: string }) => Promise<SearchIssuesResponse>>()
-      .mockResolvedValue({ issues: [], total: 0 });
-    installFakeSearchApi(searchIssues);
+  it("propagates non-404 failures instead of caching them as 'no such issue'", async () => {
+    const getIssue = vi
+      .fn<(id: string) => Promise<Issue>>()
+      .mockRejectedValue(new ApiError("boom", 500, "Internal Server Error"));
+    installFakeIssueApi(getIssue);
 
-    const data = await qc.fetchQuery(issueIdentifierOptions(WS_ID, "MUL-999"));
-
-    expect(data).toBeNull();
+    await expect(
+      qc.fetchQuery(issueIdentifierOptions(WS_ID, "MUL-9")),
+    ).rejects.toThrow("boom");
   });
+
+  it.each(["found", "missing"] as const)(
+    "shares a pending %s lookup across rapid observer remounts and caches its result",
+    async (outcome) => {
+      let resolveLookup!: (issue: Issue) => void;
+      let rejectLookup!: (error: Error) => void;
+      let abortedLookups = 0;
+      const getIssue = vi
+        .fn<(id: string, options?: { signal?: AbortSignal }) => Promise<Issue>>()
+        .mockImplementation((_id, options) => new Promise((resolve, reject) => {
+          resolveLookup = resolve;
+          rejectLookup = reject;
+          options?.signal?.addEventListener("abort", () => {
+            abortedLookups++;
+            reject(new DOMException("Unmounted", "AbortError"));
+          }, { once: true });
+        }));
+      installFakeIssueApi(getIssue);
+
+      const options = issueIdentifierOptions(WS_ID, "MUL-7");
+      // Streaming rich content can remove the last mention observer before
+      // its response arrives, then render that same identifier again.
+      for (let i = 0; i < 20; i++) {
+        const observer = new QueryObserver(qc, options);
+        const unsubscribe = observer.subscribe(() => {});
+        unsubscribe();
+      }
+
+      expect(getIssue).toHaveBeenCalledTimes(1);
+      expect(abortedLookups).toBe(0);
+      const completed = qc.fetchQuery(options);
+      if (outcome === "found") {
+        resolveLookup(makeIssue(7));
+      } else {
+        rejectLookup(new ApiError("issue not found", 404, "Not Found"));
+      }
+      const expected = outcome === "found" ? makeIssue(7) : null;
+      await expect(completed).resolves.toEqual(expected);
+
+      const observer = new QueryObserver(qc, options);
+      const unsubscribe = observer.subscribe(() => {});
+      expect(observer.getCurrentResult().data).toEqual(expected);
+      expect(getIssue).toHaveBeenCalledTimes(1);
+      unsubscribe();
+    },
+  );
 
   it("keys the query by workspace and identifier", () => {
     expect(issueKeys.identifier(WS_ID, "MUL-7")).toEqual([
@@ -762,5 +859,169 @@ describe("issueIdentifierOptions", () => {
       "identifier",
       "MUL-7",
     ]);
+  });
+});
+
+describe("sidebarIssuesOptions", () => {
+  const issues = Array.from({ length: 120 }, (_, i) => makeIssue(i));
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("walks table pages past the server's 100-row cap", async () => {
+    const listIssueTableRows = vi.fn(async (params: IssueTableRowsRequest): Promise<IssueTableRowsResponse> => {
+      const start = params.page?.cursor ? Number(params.page.cursor) : 0;
+      const end = start + Math.min(params.page?.limit ?? 50, 100);
+      return {
+        query_fingerprint: "fp",
+        group_key: null,
+        parent_id: null,
+        total: issues.length,
+        rows: issues.slice(start, end).map((issue) => ({ issue, direct_child_count: 0 })),
+        branch_total: issues.length,
+        next_cursor: end < issues.length ? String(end) : null,
+      };
+    });
+    setApiInstance({ listIssueTableRows } as unknown as ApiClient);
+    const table = { scope: { kind: "workspace" }, filters: {}, sort: { field: "position", direction: "asc" } } as const;
+
+    const result = await new QueryClient().fetchQuery(sidebarIssuesOptions(WS_ID, "view:a", { table }, 120));
+
+    expect(result.issues).toHaveLength(120);
+    expect(result.total).toBe(120);
+    expect(listIssueTableRows.mock.calls.map(([params]) => params.page)).toEqual([
+      { limit: 100, cursor: null },
+      { limit: 20, cursor: "100" },
+    ]);
+  });
+});
+
+describe("fetchIssueByRef", () => {
+  it("does not copy an identifier entry that outlived the UUID entry back under the UUID", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const issue = makeIssue(7);
+    const getIssue = vi.fn().mockResolvedValue(issue);
+    setApiInstance({ getIssue } as unknown as ApiClient);
+    qc.setQueryData(issueKeys.detail(WS_ID, issue.identifier), { ...issue, title: "Outdated" });
+
+    expect(await fetchIssueByRef(qc, WS_ID, issue.identifier)).toEqual(issue);
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, issue.id))).toEqual(issue);
+
+    // Both entries are there now, so another call is answered from the cache.
+    await fetchIssueByRef(qc, WS_ID, issue.identifier);
+    expect(getIssue).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers an identifier from the issue loaded by UUID", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const issue = makeIssue(7);
+    const getIssue = vi.fn().mockResolvedValue(issue);
+    setApiInstance({ getIssue } as unknown as ApiClient);
+    qc.setQueryData(issueKeys.detail(WS_ID, issue.id), issue);
+
+    expect(await fetchIssueByRef(qc, WS_ID, issue.identifier)).toEqual(issue);
+    expect(getIssue).not.toHaveBeenCalled();
+    // An identifier URL resolves through this entry.
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, issue.identifier))).toEqual(issue);
+  });
+
+  it("refreshes an invalidated UUID entry instead of keeping its outdated issue", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const issue = makeIssue(7);
+    const getIssue = vi.fn().mockResolvedValue(issue);
+    setApiInstance({ getIssue } as unknown as ApiClient);
+    const outdated = { ...issue, title: "Outdated" };
+    qc.setQueryData(issueKeys.detail(WS_ID, issue.id), outdated);
+    qc.setQueryData(issueKeys.detail(WS_ID, issue.identifier), outdated);
+    await qc.invalidateQueries({ queryKey: issueKeys.all(WS_ID) });
+
+    expect(await fetchIssueByRef(qc, WS_ID, issue.identifier)).toEqual(issue);
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, issue.id))).toEqual(issue);
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, issue.identifier))).toEqual(issue);
+    expect(getIssue).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("prefetchIssuePage", () => {
+  it("shares one issue request with a link warming the same issue by its identifier", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const issue = makeIssue(7);
+    const getIssue = vi.fn().mockResolvedValue(issue);
+    const listAttachments = vi.fn().mockResolvedValue([]);
+    setApiInstance({
+      getIssue,
+      listTimeline: vi.fn().mockResolvedValue([]),
+      listTasksByIssue: vi.fn().mockResolvedValue([]),
+      listChildIssues: vi.fn().mockResolvedValue({ issues: [] }),
+      listAttachments,
+    } as unknown as ApiClient);
+
+    await Promise.all([
+      prefetchIssuePage(qc, WS_ID, issue.id, issue.identifier),
+      fetchIssueByRef(qc, WS_ID, issue.identifier),
+    ]);
+
+    expect(getIssue).toHaveBeenCalledTimes(1);
+    expect(getIssue.mock.calls[0]?.[0]).toBe("MUL-7");
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, "MUL-7"))).toBe(issue);
+    expect(qc.getQueryData(issueKeys.detail(WS_ID, issue.id))).toBe(issue);
+    expect(listAttachments).toHaveBeenCalledWith(issue.id);
+    expect(qc.getQueryData(issueKeys.attachments(issue.id))).toEqual([]);
+  });
+});
+
+describe("issueTimelineOptions", () => {
+  it("matches issueTasksOptions focus freshness so timeline and run cards recover together", () => {
+    const timelineOpts = issueTimelineOptions("issue-1");
+    const tasksOpts = issueTasksOptions("issue-1");
+    expect(timelineOpts.staleTime).toBe(30_000);
+    expect(timelineOpts.refetchOnWindowFocus).toBe(true);
+    expect(timelineOpts.staleTime).toBe(tasksOpts.staleTime);
+    expect(timelineOpts.refetchOnWindowFocus).toBe(tasksOpts.refetchOnWindowFocus);
+  });
+});
+
+describe("issueEnvironmentsOptions", () => {
+  const action = (status: IssueEnvironmentActionRecord["status"]) =>
+    ({ id: `cmd-${status}`, action: "start", status }) as IssueEnvironmentActionRecord;
+  const environment = (overrides: Partial<IssueEnvironment>) =>
+    ({ id: "env-1", ended_at: null, pending_action: null, ...overrides }) as IssueEnvironment;
+  const response = (overrides: Partial<IssueEnvironmentsResponse>): IssueEnvironmentsResponse => ({
+    environments: [],
+    configs: [],
+    pending_starts: [],
+    failed_starts: [],
+    ...overrides,
+  });
+
+  function intervalFor(data: IssueEnvironmentsResponse | undefined) {
+    const qc = new QueryClient();
+    const options = issueEnvironmentsOptions(WS_ID, "issue-1");
+    if (data) qc.setQueryData(options.queryKey, data);
+    // The observer only reads the cache; it is never subscribed, so nothing fetches.
+    const query = new QueryObserver(qc, options).getCurrentQuery();
+    if (typeof options.refetchInterval !== "function") throw new Error("missing refetch policy");
+    return options.refetchInterval(query);
+  }
+
+  it("does not poll an issue with nothing the server derives from time", () => {
+    expect(intervalFor(response({}))).toBe(false);
+    expect(intervalFor(response({ environments: [environment({ ended_at: "2026-12-12T00:00:00Z" })] }))).toBe(false);
+  });
+
+  it("polls each minute while an environment is live or a failed start is listed", () => {
+    expect(intervalFor(response({ environments: [environment({ state: "running" })] }))).toBe(60_000);
+    expect(intervalFor(response({ environments: [environment({ state: "unreachable" })] }))).toBe(60_000);
+    expect(intervalFor(response({ failed_starts: [action("expired")] }))).toBe(60_000);
+  });
+
+  it("polls quickly while a start or command is pending", () => {
+    expect(intervalFor(response({ pending_starts: [action("pending")] }))).toBe(5_000);
+    expect(intervalFor(response({ environments: [environment({ pending_action: action("pending") })] }))).toBe(5_000);
+  });
+
+  it("keeps retrying a first read that failed", () => {
+    expect(intervalFor(undefined)).toBe(60_000);
   });
 });

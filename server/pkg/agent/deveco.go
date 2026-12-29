@@ -119,19 +119,15 @@ func (b *devecoBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	args = append(args, filterCustomArgs(opts.CustomArgs, devecoBlockedArgs, b.cfg.Logger)...)
 	args = append(args, prompt)
 
-	cmd := exec.CommandContext(runCtx, execPath, args...)
+	cmd := b.cfg.commandAt(execPath).exec(runCtx, args...)
 	hideAgentWindow(cmd)
-	// Run deveco in its own process group so cancellation can reach the whole
-	// tree (deveco plus any tool subprocess it spawns), not just the direct
-	// child — otherwise a cancelled or restarted run can orphan a descendant.
-	configureProcessGroup(cmd)
 	// Take over context cancellation: drive a graceful, group-wide
 	// SIGTERM→SIGKILL from the cancellation goroutine below and close the
 	// stdout read end only after the tree has been signalled. Returning nil
 	// here keeps os/exec from racing us with its own kill; WaitDelay is the
 	// hard backstop.
 	cmd.Cancel = func() error { return nil }
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", args)
+	b.cfg.logAgentCommand(cmd, newAgentCommandLogArgs(args, trustAgentCommandPositional(0, "run")))
 	cmd.WaitDelay = 10 * time.Second
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
@@ -154,7 +150,7 @@ func (b *devecoBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	}
 	cmd.Stderr = newLogWriter(b.cfg.Logger, "[deveco:stderr] ")
 
-	if err := cmd.Start(); err != nil {
+	if err := startOwnedProcessTree(cmd, b.cfg.Logger); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start deveco: %w", err)
 	}
@@ -182,11 +178,11 @@ func (b *devecoBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		case <-runCtx.Done():
 		}
 		if cmd.Process != nil {
-			signalProcessGroup(cmd.Process, syscall.SIGTERM)
+			signalProcessGroup(cmd, syscall.SIGTERM)
 			select {
 			case <-procDone: // exited within the grace window
 			case <-time.After(devecoTerminateGrace()):
-				signalProcessGroup(cmd.Process, syscall.SIGKILL)
+				signalProcessGroup(cmd, syscall.SIGKILL)
 			}
 		}
 		_ = stdout.Close()
@@ -200,7 +196,7 @@ func (b *devecoBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		startTime := time.Now()
 		scanResult := b.processEvents(stdout, msgCh)
 
-		exitErr := cmd.Wait()
+		exitErr := waitOwnedProcessTree(cmd)
 		close(procDone)
 		duration := time.Since(startTime)
 
@@ -377,8 +373,8 @@ func (b *devecoBackend) handleTextEvent(event devecoEvent, ch chan<- Message, ou
 }
 
 // handleToolUseEvent processes "tool_use" events. A single tool_use event
-// contains both the call and result in part.state when the tool has completed
-// (state.status == "completed").
+// contains both the call and result in part.state when the tool reaches a
+// terminal state (state.status is "completed" or "error").
 func (b *devecoBackend) handleToolUseEvent(event devecoEvent, ch chan<- Message) {
 	var input map[string]any
 	if event.Part.State != nil && event.Part.State.Input != nil {
@@ -392,8 +388,15 @@ func (b *devecoBackend) handleToolUseEvent(event devecoEvent, ch chan<- Message)
 		Input:  input,
 	})
 
-	if event.Part.State != nil && event.Part.State.Status == "completed" {
-		outputStr := extractDevecoToolOutput(event.Part.State.Output)
+	// Pair every terminal tool-use with a tool-result. The daemon uses this
+	// pair to track in-flight tools, so dropping error results would leave its
+	// counter permanently elevated and suppress the normal idle watchdog.
+	state := event.Part.State
+	if state != nil && (state.Status == "completed" || state.Status == "error") {
+		outputStr := extractDevecoToolOutput(state.Output)
+		if state.Status == "error" && state.Error != "" {
+			outputStr = state.Error
+		}
 		trySend(ch, Message{
 			Type:   MessageToolResult,
 			Tool:   event.Part.Tool,
@@ -488,6 +491,7 @@ type devecoToolState struct {
 	Status string          `json:"status,omitempty"`
 	Input  json.RawMessage `json:"input,omitempty"`
 	Output any             `json:"output,omitempty"`
+	Error  string          `json:"error,omitempty"`
 }
 
 // devecoError represents an error event from deveco.

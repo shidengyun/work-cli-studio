@@ -11,6 +11,14 @@ vi.mock("@multica/core/hooks", () => ({
   useWorkspaceId: () => "workspace-1",
 }));
 
+vi.mock("@multica/core/issue-statuses/hooks", () => ({
+  useIssueStatuses: () => ({
+    iconOf: () => null,
+    colorOf: (status: string) =>
+      status === "awaiting_response" ? "#f97316" : null,
+  }),
+}));
+
 vi.mock("@multica/core/issues/queries", () => ({
   issueListOptions: () => ({ queryKey: ["issues"] }),
   issueDetailOptions: (_workspaceId: string, issueId: string) => ({
@@ -19,8 +27,24 @@ vi.mock("@multica/core/issues/queries", () => ({
 }));
 
 vi.mock("./status-icon", () => ({
-  StatusIcon: ({ className }: { className?: string }) => (
-    <svg data-testid="status-icon" className={className} />
+  StatusIcon: ({
+    status,
+    category,
+    color,
+    className,
+  }: {
+    status: string;
+    category?: string;
+    color?: string | null;
+    className?: string;
+  }) => (
+    <svg
+      data-testid="status-icon"
+      data-status={status}
+      data-category={category}
+      data-color={color}
+      className={className}
+    />
   ),
 }));
 
@@ -38,6 +62,13 @@ describe("IssueChip", () => {
               title: "A very long issue title that should stay inside a narrow chat bubble",
               status: "todo",
             },
+            {
+              id: "issue-2",
+              identifier: "MUL-6956",
+              title: "Custom status color in Chat",
+              status: "awaiting_response",
+              status_category: "started",
+            },
           ],
         } as ReturnType<typeof useQuery>;
       }
@@ -45,24 +76,42 @@ describe("IssueChip", () => {
     });
   });
 
-  it("caps the chip to its parent container and truncates the title", () => {
-    render(<IssueChip issueId="issue-1" />);
+  it("is marked as awaiting its size only while the issue loads", () => {
+    mockUseQuery.mockReturnValue({ data: undefined, isLoading: true } as ReturnType<typeof useQuery>);
+    const { container, rerender } = render(<IssueChip issueId="issue-1" fallbackLabel="MUL-3405" />);
+    expect(container.querySelector("[data-awaiting-size]")).not.toBeNull();
 
-    const chip = screen.getByText("MUL-3405").closest(".issue-mention");
-    expect(chip).toHaveClass("min-w-0", "max-w-full");
-    expect(screen.getByText("A very long issue title that should stay inside a narrow chat bubble"))
-      .toHaveClass("min-w-0", "truncate");
+    // Gone, or no access: the label is final.
+    mockUseQuery.mockReturnValue({ data: undefined, isLoading: false } as ReturnType<typeof useQuery>);
+    rerender(<IssueChip issueId="issue-1" fallbackLabel="MUL-3405" />);
+    expect(container.querySelector("[data-awaiting-size]")).toBeNull();
   });
 
-  it("truncates unresolved fallback labels inside the chip width", () => {
-    render(
-      <IssueChip
-        issueId="missing-issue"
-        fallbackLabel="MUL-999999999999999999999999999999999"
-      />,
-    );
+  it("paints a custom status with its catalog color instead of the category token", () => {
+    render(<IssueChip issueId="issue-2" />);
 
-    expect(screen.getByText("MUL-999999999999999999999999999999999"))
-      .toHaveClass("min-w-0", "truncate");
+    expect(screen.getByTestId("status-icon")).toHaveAttribute(
+      "data-status",
+      "awaiting_response",
+    );
+    expect(screen.getByTestId("status-icon")).toHaveAttribute(
+      "data-category",
+      "started",
+    );
+    expect(screen.getByTestId("status-icon")).toHaveAttribute(
+      "data-color",
+      "#f97316",
+    );
+  });
+
+  it("emphasizes the identifier and fallback label when selected", () => {
+    const { rerender } = render(<IssueChip issueId="issue-1" />);
+    expect(screen.getByText("MUL-3405")).toHaveClass("font-medium", "text-muted-foreground");
+
+    rerender(<IssueChip issueId="issue-1" selected />);
+    expect(screen.getByText("MUL-3405")).toHaveClass("font-semibold", "text-foreground");
+
+    rerender(<IssueChip issueId="missing-issue" fallbackLabel="MUL-99" selected />);
+    expect(screen.getByText("MUL-99")).toHaveClass("font-semibold", "text-foreground");
   });
 });

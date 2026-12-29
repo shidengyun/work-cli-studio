@@ -2,24 +2,25 @@
 
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { Extension } from "@tiptap/core";
+import { Extension, type Editor } from "@tiptap/core";
 import { Document } from "@tiptap/extension-document";
 import { Paragraph } from "@tiptap/extension-paragraph";
 import { Text } from "@tiptap/extension-text";
 import Placeholder from "@tiptap/extension-placeholder";
+import { UndoRedo } from "@tiptap/extensions";
+import { EditorState } from "@tiptap/pm/state";
 import {
   getShortcut,
   isPlainShortcut,
   type ShortcutChord,
 } from "@multica/core/shortcuts";
 import { cn } from "@multica/ui/lib/utils";
+import { useSaveOnLeave } from "../common/use-save-on-leave";
 import { useT } from "../i18n";
 import { createSubmitShortcutExtension } from "./extensions/submit-shortcut";
 import "./title-editor.css";
 
-// ---------------------------------------------------------------------------
 // Types
-// ---------------------------------------------------------------------------
 
 interface TitleEditorProps {
   defaultValue?: string;
@@ -39,7 +40,11 @@ interface TitleEditorProps {
    * exactly what #5532 removed.
    */
   onSubmitShortcut?: () => void;
-  onBlur?: (value: string) => void;
+  /**
+   * `base` is the `defaultValue` the text was typed over. It lags the prop when
+   * a new title arrives while the user is typing, which the editor ignores.
+   */
+  onBlur?: (value: string, base: string) => void;
   onChange?: (value: string) => void;
   /**
    * Called once when the Tiptap instance exists and its DOM is attached
@@ -47,6 +52,13 @@ interface TitleEditorProps {
    * Same contract as ContentEditorProps.onReady.
    */
   onReady?: () => void;
+  /**
+   * For a title that is already saved as `defaultValue`: Escape puts it back
+   * instead of finishing the edit, and so does leaving the field empty. While
+   * the field is empty the saved title is its placeholder. A title still being
+   * composed has nothing to go back to, so this is off by default.
+   */
+  revertible?: boolean;
 }
 
 interface TitleEditorRef {
@@ -61,17 +73,13 @@ interface TitleEditorRef {
   focusAtCoords: (coords: { x: number; y: number }) => void;
 }
 
-// ---------------------------------------------------------------------------
 // Single-paragraph document — prevents Enter from creating new lines
-// ---------------------------------------------------------------------------
 
 const SingleLineDocument = Document.extend({
   content: "paragraph",
 });
 
-// ---------------------------------------------------------------------------
-// Keyboard shortcuts: Enter → submit, Escape → blur
-// ---------------------------------------------------------------------------
+// Keyboard shortcuts: Enter → submit, Escape → blur, or cancel when revertible
 
 /**
  * Whether `onSubmitShortcut` may fire for the configured `send` chord.
@@ -92,6 +100,7 @@ export function titleShortcutSubmitAllowed(
 
 function createTitleKeymap(opts: {
   onSubmitRef: React.RefObject<(() => void) | undefined>;
+  onCancelRef: React.RefObject<() => void>;
 }) {
   return Extension.create({
     name: "titleKeymap",
@@ -104,6 +113,7 @@ function createTitleKeymap(opts: {
         },
         "Shift-Enter": () => true, // swallow — no line breaks
         Escape: ({ editor }) => {
+          opts.onCancelRef.current?.();
           editor.commands.blur();
           return true;
         },
@@ -112,9 +122,23 @@ function createTitleKeymap(opts: {
   });
 }
 
-// ---------------------------------------------------------------------------
+const titleContent = (text: string) =>
+  text
+    ? { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] }
+    : "";
+
+/**
+ * Shows a saved title in place of the text and starts undo over from it, or
+ * undo could put an outdated title back for the next blur to save over this
+ * one. `addToHistory: false` does not stop that after an edit made with Cmd+A.
+ */
+function showSavedTitle(editor: Editor, title: string) {
+  editor.commands.setContent(titleContent(title), { emitUpdate: false });
+  const { doc, selection, plugins } = editor.state;
+  editor.view.updateState(EditorState.create({ doc, selection, plugins }));
+}
+
 // Component
-// ---------------------------------------------------------------------------
 
 const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
   function TitleEditor(
@@ -128,6 +152,7 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
       onBlur,
       onChange,
       onReady,
+      revertible = false,
     },
     ref,
   ) {
@@ -144,6 +169,17 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
     onChangeRef.current = onChange;
     onReadyRef.current = onReady;
 
+    // The plugin calls the getter whenever it draws, so it follows the title.
+    const placeholderRef = useRef(placeholderText);
+    placeholderRef.current = (revertible && defaultValue) || placeholderText;
+    // The saved title the text on screen was typed over.
+    const baseRef = useRef(defaultValue);
+    const revertRef = useRef<() => void>(() => {});
+    const onCancelRef = useRef<() => void>(() => {});
+    onCancelRef.current = () => {
+      if (revertible) revertRef.current();
+    };
+
     // `useEditor` reads `extensions` once at mount and no host toggles this
     // prop over its lifetime, so pin the mount-time answer rather than let the
     // extension list depend on whichever render happened to create the editor.
@@ -151,18 +187,17 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
 
     const editor = useEditor({
       immediatelyRender: false,
-      content: defaultValue
-        ? { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: defaultValue }] }] }
-        : "",
+      content: titleContent(defaultValue),
       extensions: [
         SingleLineDocument,
         Paragraph,
         Text,
+        UndoRedo,
         Placeholder.configure({
-          placeholder: placeholderText,
+          placeholder: () => placeholderRef.current,
           showOnlyCurrent: false,
         }),
-        createTitleKeymap({ onSubmitRef }),
+        createTitleKeymap({ onSubmitRef, onCancelRef }),
         // Added last so its ProseMirror plugin sits ahead of the keymap above
         // — same placement the ContentEditor extension list relies on. It
         // brings the configured `send` chord, the IME guards, and key-repeat
@@ -181,7 +216,7 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
       ],
       editorProps: {
         attributes: {
-          class: cn("title-editor outline-none", className),
+          class: cn("title-editor outline-none", revertible && "title-editor-revertible", className),
           role: "textbox",
           "aria-multiline": "false",
           "aria-label": placeholderText || t(($) => $.title_editor.title_aria_label),
@@ -191,9 +226,18 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
         onChangeRef.current?.(ed.getText());
       },
       onBlur: ({ editor: ed }) => {
-        onBlurRef.current?.(ed.getText());
+        // Untouched counts too: a newer title that arrived meanwhile shows now.
+        const text = ed.getText();
+        if (revertible && (!text.trim() || text === baseRef.current)) revertRef.current();
+        onBlurRef.current?.(ed.getText(), baseRef.current);
       },
     });
+    revertRef.current = () => {
+      if (!editor || editor.isDestroyed) return;
+      baseRef.current = defaultValue;
+      if (editor.getText() === defaultValue) return;
+      showSavedTitle(editor, defaultValue);
+    };
 
     // Signal readonly-first hosts that the deferred editor now exists. Fired
     // from a passive effect so it runs after the commit that attached the
@@ -204,6 +248,11 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
       readyFiredRef.current = true;
       onReadyRef.current?.();
     }, [editor]);
+
+    // Hosts save on blur, and leaving the page does not always cause one.
+    useSaveOnLeave(() => {
+      if (editor?.isFocused) editor.view.dom.blur();
+    });
 
     // Auto-focus after mount — delay to wait for Dialog open animation
     useEffect(() => {
@@ -232,7 +281,10 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
       lastDefaultValueRef.current = defaultValue;
 
       // Already in sync — nothing to do.
-      if (editor.getText() === defaultValue) return;
+      if (editor.getText() === defaultValue) {
+        baseRef.current = defaultValue;
+        return;
+      }
 
       // Focused + dirty: editor text diverges from the previous external
       // value, meaning the user has typed in this session. Preserve input.
@@ -241,17 +293,8 @@ const TitleEditor = forwardRef<TitleEditorRef, TitleEditorProps>(
       // roll it back.
       if (editor.isFocused && editor.getText() !== prevDefaultValue) return;
 
-      editor.commands.setContent(
-        defaultValue
-          ? {
-              type: "doc",
-              content: [
-                { type: "paragraph", content: [{ type: "text", text: defaultValue }] },
-              ],
-            }
-          : "",
-        { emitUpdate: false },
-      );
+      baseRef.current = defaultValue;
+      showSavedTitle(editor, defaultValue);
     }, [defaultValue, editor]);
 
     useImperativeHandle(ref, () => ({

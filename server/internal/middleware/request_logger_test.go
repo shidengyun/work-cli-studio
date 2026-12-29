@@ -92,6 +92,14 @@ func TestRequestLogger_500StaysError(t *testing.T) {
 	requireLogLevel(t, logs, "ERROR", "WARN", "INFO")
 }
 
+func TestRequestLogger_ClientClosedRequestStaysInfo(t *testing.T) {
+	logs := runRequestLogger(t, 499, "")
+	requireLogLevel(t, logs, "INFO", "WARN", "ERROR")
+	if !strings.Contains(logs.String(), "status=499") {
+		t.Fatalf("canceled request lost its status: %s", logs.String())
+	}
+}
+
 func TestRequestLogger_200StaysInfo(t *testing.T) {
 	logs := runRequestLogger(t, http.StatusOK, `{"ok":true}`)
 	requireLogLevel(t, logs, "INFO", "WARN", "ERROR")
@@ -138,7 +146,7 @@ func TestRequestLogger_LargeBodyBeyondCaptureLimit(t *testing.T) {
 	requireLogLevel(t, logs, "WARN", "INFO", "ERROR")
 }
 
-func TestRedactWebhookPath(t *testing.T) {
+func TestRedactCredentialPath(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		in, want string
@@ -147,12 +155,14 @@ func TestRedactWebhookPath(t *testing.T) {
 		{"/api/webhooks/autopilots/awt_secret/", "/api/webhooks/autopilots/[redacted]/"},
 		{"/api/webhooks/autopilots/", "/api/webhooks/autopilots/"},
 		{"/api/webhooks/github", "/api/webhooks/github"},
+		{"/api/share-links/0123456789abcdef", "/api/share-links/[redacted]"},
+		{"/api/share-links/join", "/api/share-links/join"},
 		{"/api/runtimes/abc", "/api/runtimes/abc"},
 		{"/", "/"},
 	}
 	for _, tc := range cases {
-		if got := redactWebhookPath(tc.in); got != tc.want {
-			t.Errorf("redactWebhookPath(%q) = %q, want %q", tc.in, got, tc.want)
+		if got := redactCredentialPath(tc.in); got != tc.want {
+			t.Errorf("redactCredentialPath(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

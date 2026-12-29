@@ -10,6 +10,8 @@
  * then return without an adapter, producing a dead click on web. These tests
  * pin the no-adapter path for both chips.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { NavigationProvider } from "../../navigation/context";
@@ -21,26 +23,22 @@ vi.mock("@tiptap/react", () => ({
 }));
 
 vi.mock("@multica/core/paths", () => ({
+  issueRouteRef: (issue: { id: string; identifier?: string | null }) => issue.identifier || issue.id,
   useWorkspacePaths: () => ({
     issueDetail: (id: string) => `/acme/issues/${id}`,
     projectDetail: (id: string) => `/acme/projects/${id}`,
   }),
 }));
 
-const { newTabPreferred } = vi.hoisted(() => ({ newTabPreferred: { value: false } }));
-
-vi.mock("@multica/core/issues/stores", () => ({
-  useIssueLinkStore: (selector: (s: { openInNewTab: boolean }) => unknown) =>
-    selector({ openInNewTab: newTabPreferred.value }),
-}));
-
 vi.mock("../../issues/components/issue-chip", () => ({
+  useChipIssue: () => undefined,
   IssueChip: ({ fallbackLabel }: { fallbackLabel?: string }) => (
     <span data-testid="issue-chip">{fallbackLabel}</span>
   ),
 }));
 
 vi.mock("../../projects/components/project-chip", () => ({
+  useChipProject: () => undefined,
   ProjectChip: ({ fallbackLabel }: { fallbackLabel?: string }) => (
     <span data-testid="project-chip">{fallbackLabel}</span>
   ),
@@ -58,6 +56,7 @@ function makeAdapter(overrides: Partial<NavigationAdapter> = {}): NavigationAdap
     back: vi.fn(),
     pathname: "/",
     searchParams: new URLSearchParams(),
+    hash: "",
     getShareableUrl: (p) => `https://app.example${p}`,
     ...overrides,
   };
@@ -138,6 +137,19 @@ describe("MentionView issue mention", () => {
   const ISSUE_ID = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed";
   const ISSUE_PATH = `/acme/issues/${ISSUE_ID}`;
 
+  it("pushes in place on plain click — same as the readonly chip", () => {
+    const push = vi.fn();
+    const openInNewTab = vi.fn();
+    renderMention(
+      { type: "issue", id: ISSUE_ID, label: "MUL-7" },
+      makeAdapter({ push, openInNewTab }),
+    );
+
+    fireEvent.click(screen.getByTestId("issue-chip"));
+    expect(push).toHaveBeenCalledWith(ISSUE_PATH);
+    expect(openInNewTab).not.toHaveBeenCalled();
+  });
+
   // The reference implementation the project mention was aligned to — guard it
   // so the two chips can't drift apart again.
   it("leaves modifier-click to the browser when openInNewTab is absent (web)", () => {
@@ -167,5 +179,32 @@ describe("MentionView issue mention", () => {
     expect(defaultNotPrevented).toBe(false);
     expect(openInNewTab).toHaveBeenCalledWith(ISSUE_PATH, "MUL-7");
     expect(push).not.toHaveBeenCalled();
+  });
+});
+
+// #12498: plain-text inline NodeViews must sit on the text baseline like the
+// readonly renderer; only the chip mentions are vertically centered. The
+// shared `[data-node-view-wrapper]` rule used to center every wrapper, which
+// pushed `@Name` ~1.8px below the adjacent text in the editor.
+describe("MentionView line-box alignment", () => {
+  const wrapperOf = (el: HTMLElement) => el.parentElement as HTMLElement;
+
+  it("keeps plain-text member mentions on the baseline", () => {
+    renderMention({ type: "member", id: "u1", label: "Alice" }, makeAdapter());
+    expect(wrapperOf(screen.getByText("@Alice"))).not.toHaveClass("align-middle");
+  });
+
+  it("vertically centers issue and project chips, matching readonly content", () => {
+    renderMention({ type: "issue", id: "i1", label: "MUL-7" }, makeAdapter());
+    renderMention({ type: "project", id: PROJECT_ID, label: "Roadmap" }, makeAdapter());
+    expect(screen.getByTestId("issue-chip").closest(".inline")).toHaveClass("align-middle");
+    expect(screen.getByTestId("project-chip").closest(".inline")).toHaveClass("align-middle");
+  });
+
+  it("does not center every NodeView wrapper from the shared editor CSS", () => {
+    const css = readFileSync(join(__dirname, "../styles/shell.css"), "utf8");
+    const rule = css.match(/\.rich-text-editor \[data-node-view-wrapper\] \{([^}]*)\}/);
+    expect(rule).not.toBeNull();
+    expect(rule![1]).not.toMatch(/vertical-align/);
   });
 });
