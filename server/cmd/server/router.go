@@ -1823,7 +1823,6 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 	// Public API
 	r.Get("/api/config", h.GetConfig)
-	r.Get("/api/verification-codes", h.ListVerificationCodes)
 	r.With(contactSalesRL).Post("/api/contact-sales", h.CreateContactSales)
 	// The marketing site's shared footer star. Reads and spins live on
 	// separate paths because the limiter keys on path and IP.
@@ -2148,7 +2147,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			r.Route("/{id}", func(r chi.Router) {
 				// Member-level access
 				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURLWithSuperAdminReadGate(queries, "id", h.IsSuperAdminRequest, allowSuperAdminIssueRead))
+					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
 					r.Get("/", h.GetWorkspace)
 					r.With(h.RequireTrigger).Put("/pin", h.SetWorkspacePinned)
 					r.Get("/members", h.ListMembersWithUser)
@@ -2525,7 +2524,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 		// --- Workspace-scoped routes (all require workspace membership) ---
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.RequireWorkspaceMemberWithSuperAdminReadGate(queries, h.IsSuperAdminRequest, allowSuperAdminIssueRead))
+			r.Use(middleware.RequireWorkspaceMember(queries))
 
 			// Assignee frequency
 			r.Get("/api/assignee-frequency", h.GetAssigneeFrequency)

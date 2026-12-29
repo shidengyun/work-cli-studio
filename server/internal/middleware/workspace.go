@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/featureflag"
@@ -21,7 +20,6 @@ type contextKey int
 const (
 	ctxKeyWorkspaceID contextKey = iota
 	ctxKeyMember
-	ctxKeySuperAdminRead
 )
 
 // MemberFromContext returns the workspace member injected by the workspace middleware.
@@ -45,18 +43,6 @@ func SetMemberContext(ctx context.Context, workspaceID string, member db.Member)
 		UserID:      util.UUIDToString(member.UserID),
 		WorkspaceID: workspaceID,
 	})
-	return ctx
-}
-
-func SetSuperAdminReadContext(ctx context.Context, workspaceID string, userID pgtype.UUID) context.Context {
-	workspaceUUID, _ := util.ParseUUID(workspaceID)
-	ctx = context.WithValue(ctx, ctxKeyWorkspaceID, workspaceID)
-	ctx = context.WithValue(ctx, ctxKeyMember, db.Member{
-		WorkspaceID: workspaceUUID,
-		UserID:      userID,
-		Role:        "member",
-	})
-	ctx = context.WithValue(ctx, ctxKeySuperAdminRead, true)
 	return ctx
 }
 
@@ -182,13 +168,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // (fallback), validates membership, and injects the member and workspace ID
 // into the request context.
 func RequireWorkspaceMember(queries *db.Queries) func(http.Handler) http.Handler {
-	return buildMiddleware(queries, resolveWorkspaceUUID(queries), nil, nil, nil)
+	return buildMiddleware(queries, resolveWorkspaceUUID(queries), nil)
 }
 
 // RequireWorkspaceRole is like RequireWorkspaceMember but additionally checks
 // that the member has one of the specified roles.
 func RequireWorkspaceRole(queries *db.Queries, roles ...string) func(http.Handler) http.Handler {
-	return buildMiddleware(queries, resolveWorkspaceUUID(queries), roles, nil, nil)
+	return buildMiddleware(queries, resolveWorkspaceUUID(queries), roles)
 }
 
 // RequireWorkspaceMemberFromURL resolves the workspace ID from a chi URL
@@ -200,7 +186,7 @@ func RequireWorkspaceMemberFromURL(queries *db.Queries, param string) func(http.
 			return "", nil
 		}
 		return id, nil
-	}, nil, nil, nil)
+	}, nil)
 }
 
 // RequireWorkspaceRoleFromURL is like RequireWorkspaceMemberFromURL but
@@ -212,35 +198,10 @@ func RequireWorkspaceRoleFromURL(queries *db.Queries, param string, roles ...str
 			return "", nil
 		}
 		return id, nil
-	}, roles, nil, nil)
+	}, roles)
 }
 
-type SuperAdminChecker func(*http.Request) bool
-type SuperAdminReadGate func(*http.Request) bool
-
-func RequireWorkspaceMemberWithSuperAdmin(queries *db.Queries, isSuperAdmin SuperAdminChecker) func(http.Handler) http.Handler {
-	return RequireWorkspaceMemberWithSuperAdminReadGate(queries, isSuperAdmin, nil)
-}
-
-func RequireWorkspaceMemberWithSuperAdminReadGate(queries *db.Queries, isSuperAdmin SuperAdminChecker, allowRead SuperAdminReadGate) func(http.Handler) http.Handler {
-	return buildMiddleware(queries, resolveWorkspaceUUID(queries), nil, isSuperAdmin, allowRead)
-}
-
-func RequireWorkspaceMemberFromURLWithSuperAdmin(queries *db.Queries, param string, isSuperAdmin SuperAdminChecker) func(http.Handler) http.Handler {
-	return RequireWorkspaceMemberFromURLWithSuperAdminReadGate(queries, param, isSuperAdmin, nil)
-}
-
-func RequireWorkspaceMemberFromURLWithSuperAdminReadGate(queries *db.Queries, param string, isSuperAdmin SuperAdminChecker, allowRead SuperAdminReadGate) func(http.Handler) http.Handler {
-	return buildMiddleware(queries, func(r *http.Request) (string, error) {
-		id := chi.URLParam(r, param)
-		if id == "" {
-			return "", nil
-		}
-		return id, nil
-	}, nil, isSuperAdmin, allowRead)
-}
-
-func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []string, isSuperAdmin SuperAdminChecker, allowSuperAdminRead SuperAdminReadGate) func(http.Handler) http.Handler {
+func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			workspaceID, resolveErr := resolve(r)
@@ -292,12 +253,6 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 				WorkspaceID: wsUUID,
 			})
 			if err != nil {
-				allowRead := allowSuperAdminRead == nil || allowSuperAdminRead(r)
-				if len(roles) == 0 && isReadMethod(r.Method) && allowRead && isSuperAdmin != nil && isSuperAdmin(r) {
-					ctx := SetSuperAdminReadContext(r.Context(), workspaceID, userUUID)
-					next.ServeHTTP(w, r.WithContext(ctx))
-					return
-				}
 				writeError(w, http.StatusNotFound, "workspace not found")
 				return
 			}

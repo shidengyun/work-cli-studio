@@ -1677,12 +1677,6 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	r = h.withListBlockerViewer(r)
 	ctx := r.Context()
 
-	allWorkspaces := r.URL.Query().Get("all_workspaces") == "true"
-	if allWorkspaces && !h.IsSuperAdminRequest(r) {
-		writeError(w, http.StatusForbidden, "super admin access required")
-		return
-	}
-
 	workspaceID := h.resolveWorkspaceID(r)
 	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace_id")
 	if !ok {
@@ -2035,9 +2029,6 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	if scheduledFilter.Valid {
 		where = append(where, "(i.start_date IS NOT NULL OR i.due_date IS NOT NULL)")
 	}
-	if openOnly {
-		where = append(where, "i.status NOT IN ('done', 'cancelled')")
-	}
 	if metadataFilter != nil {
 		where = append(where, fmt.Sprintf("i.metadata @> %s::jsonb", addArg(string(metadataFilter))))
 	}
@@ -2049,9 +2040,6 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 		where = append(where, issueTableInvolvedPredicate(addArg(involvesUserFilter)))
 	}
 
-	if len(where) == 0 {
-		where = append(where, "TRUE")
-	}
 	whereSql := strings.Join(where, " AND ")
 
 	// Build ORDER BY clause.
@@ -2122,18 +2110,14 @@ LIMIT %s OFFSET %s`, whereSql, orderBy, limitRef, offsetRef)
 	}
 	issues, total := page.issues, page.total
 
+	prefix := h.getIssuePrefix(ctx, wsUUID)
 	ids := make([]pgtype.UUID, len(issues))
 	for i, issue := range issues {
 		ids[i] = issue.ID
 	}
-	prefixesByWorkspace := h.issuePrefixesByWorkspace(ctx, issues)
 	labelsMap := h.labelsByIssue(ctx, wsUUID, ids)
-	if allWorkspaces {
-		labelsMap = h.labelsByIssueAcrossWorkspaces(ctx, issues)
-	}
 	resp := make([]IssueResponse, len(issues))
 	for i, issue := range issues {
-		prefix := prefixesByWorkspace[uuidToString(issue.WorkspaceID)]
 		resp[i] = issueListRowToResponse(issue, prefix)
 		labels := labelsMap[resp[i].ID]
 		if labels == nil {

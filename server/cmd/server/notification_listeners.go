@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"net/url"
-	"os"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,7 +15,6 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
-	"github.com/multica-ai/multica/server/pkg/redact"
 )
 
 // mention represents a parsed @mention from markdown content (local alias).
@@ -28,182 +24,6 @@ type mention struct {
 }
 
 var emptyDetails = []byte("{}")
-
-type notificationListenerServices struct {
-	Email *service.EmailService
-	WeCom *service.WeComService
-}
-
-func notificationServices(configs []notificationListenerServices) notificationListenerServices {
-	if len(configs) == 0 {
-		return notificationListenerServices{}
-	}
-	return configs[0]
-}
-
-func frontendOriginForEmail() string {
-	origin := strings.TrimSpace(os.Getenv("FRONTEND_ORIGIN"))
-	if origin == "" {
-		origin = strings.TrimSpace(os.Getenv("MULTICA_APP_URL"))
-	}
-	if origin == "" {
-		origin = "https://app.multica.ai"
-	}
-	return strings.TrimRight(origin, "/")
-}
-
-func issueEmailURL(workspace db.Workspace, issue db.Issue) string {
-	if workspace.Slug == "" {
-		return ""
-	}
-	return frontendOriginForEmail() +
-		"/" + url.PathEscape(workspace.Slug) +
-		"/issues/" + url.PathEscape(util.UUIDToString(issue.ID))
-}
-
-func taskStatusFromEventType(eventType string) string {
-	switch eventType {
-	case protocol.EventTaskCompleted:
-		return "completed"
-	case protocol.EventTaskFailed:
-		return "failed"
-	default:
-		return strings.TrimPrefix(eventType, "task:")
-	}
-}
-
-func taskFailureText(payload map[string]any) string {
-	for _, key := range []string{"error", "err", "message", "failure_reason"} {
-		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
-func taskResultText(payload map[string]any) string {
-	for _, key := range []string{"output", "result"} {
-		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
-func taskResultTextFromTaskResult(raw []byte) string {
-	var payload protocol.TaskCompletedPayload
-	if err := json.Unmarshal(raw, &payload); err == nil && strings.TrimSpace(payload.Output) != "" {
-		return strings.TrimSpace(util.UnescapeBackslashEscapes(payload.Output))
-	}
-
-	var fallback map[string]any
-	if err := json.Unmarshal(raw, &fallback); err != nil {
-		return ""
-	}
-	return taskResultText(fallback)
-}
-
-func completedTaskResultText(ctx context.Context, queries *db.Queries, payload map[string]any) string {
-	if result := taskResultText(payload); result != "" {
-		return redact.Text(result)
-	}
-
-	taskID, _ := payload["task_id"].(string)
-	if taskID == "" {
-		return ""
-	}
-	task, err := queries.GetAgentTask(ctx, parseUUID(taskID))
-	if err != nil {
-		slog.Warn("task:completed email: failed to get task result", "task_id", taskID, "error", err)
-		return ""
-	}
-	return redact.Text(taskResultTextFromTaskResult(task.Result))
-}
-
-func sendTaskStatusEmails(
-	ctx context.Context,
-	queries *db.Queries,
-	emailSvc *service.EmailService,
-	e events.Event,
-	workspace db.Workspace,
-	issue db.Issue,
-	notifType string,
-	status string,
-	errorText string,
-	resultText string,
-) {
-	if emailSvc == nil {
-		return
-	}
-
-	rows, err := queries.ListIssueSubscriberMemberEmails(ctx, db.ListIssueSubscriberMemberEmailsParams{
-		IssueID:     issue.ID,
-		WorkspaceID: workspace.ID,
-	})
-	if err != nil {
-		slog.Error("task status email: failed to list member subscribers",
-			"issue_id", util.UUIDToString(issue.ID), "type", notifType, "error", err)
-		return
-	}
-
-	issueURL := issueEmailURL(workspace, issue)
-	for _, row := range rows {
-		recipientID := util.UUIDToString(row.UserID)
-		if recipientID == e.ActorID {
-			continue
-		}
-
-		var prefs map[string]string
-		if len(row.Preferences) > 0 {
-			if err := json.Unmarshal(row.Preferences, &prefs); err != nil {
-				slog.Warn("task status email: failed to parse notification preferences",
-					"user_id", recipientID, "error", err)
-			}
-		}
-		if isNotifMuted(prefs, notifType) {
-			continue
-		}
-
-		if err := emailSvc.SendTaskStatusEmail(service.TaskStatusEmail{
-			To:            row.Email,
-			WorkspaceName: workspace.Name,
-			IssueTitle:    issue.Title,
-			IssueURL:      issueURL,
-			Status:        status,
-			Error:         errorText,
-			Result:        resultText,
-		}); err != nil {
-			slog.Error("task status email: send failed",
-				"to", row.Email, "issue_id", util.UUIDToString(issue.ID), "type", notifType, "error", err)
-		}
-	}
-}
-
-func sendTaskStatusWeCom(
-	ctx context.Context,
-	weComSvc *service.WeComService,
-	workspace db.Workspace,
-	issue db.Issue,
-	status string,
-	errorText string,
-	resultText string,
-) {
-	if weComSvc == nil {
-		return
-	}
-
-	if err := weComSvc.SendTaskStatusText(ctx, service.TaskStatusEmail{
-		WorkspaceName: workspace.Name,
-		IssueTitle:    issue.Title,
-		IssueURL:      issueEmailURL(workspace, issue),
-		Status:        status,
-		Error:         errorText,
-		Result:        resultText,
-	}); err != nil {
-		slog.Error("task status wecom: send failed",
-			"issue_id", util.UUIDToString(issue.ID), "status", status, "error", err)
-	}
-}
 
 // parseMentions extracts mentions from markdown content.
 // Delegates to the shared util.ParseMentions and converts to the local type.
@@ -1620,14 +1440,6 @@ func registerNotificationListeners(bus *events.Bus, pool *pgxpool.Pool) {
 		if err != nil {
 			slog.Error("task:failed notification: failed to get issue", "issue_id", issueID, "error", err)
 			return
-		}
-		workspace, err := queries.GetWorkspace(ctx, issue.WorkspaceID)
-		if err != nil {
-			slog.Error("task:failed email: failed to get workspace",
-				"workspace_id", e.WorkspaceID, "issue_id", issueID, "error", err)
-		} else {
-			sendTaskStatusEmails(ctx, queries, services.Email, e, workspace, issue,
-				"task_failed", taskStatusFromEventType(e.Type), taskFailureText(payload), "")
 		}
 
 		exclude := map[string]bool{}
