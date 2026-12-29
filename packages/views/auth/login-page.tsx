@@ -118,7 +118,7 @@ export function LoginPage({
   const qc = useQueryClient();
   const reduceMotion = useReducedMotion();
   const [step, setStep] = useState<"email" | "code" | "two_factor" | "cli_confirm">("email");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
   const [otpShakeKey, setOtpShakeKey] = useState(0);
@@ -131,6 +131,9 @@ export function LoginPage({
   // accepted, but there is no session until this challenge is answered.
   const [twoFactor, setTwoFactor] = useState<TwoFactorChallenge | null>(null);
   const otpInputRef = useRef<HTMLInputElement>(null);
+  // Last code submitted for verification, so a rejected code still sitting in
+  // the input is not submitted again when loading clears.
+  const lastVerifiedCodeRef = useRef<string | null>(null);
   const otpClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelPendingOtpClear = useCallback(() => {
@@ -328,6 +331,18 @@ export function LoginPage({
     },
     [email, cliCallback, continueToCliConfirm, continueSignedIn, t, reduceMotion, cancelPendingOtpClear],
   );
+
+  // A six-digit code completes sign-in whether the person typed it or it was
+  // filled in for them (e.g. the local development code).
+  useEffect(() => {
+    if (step !== "code" || code.length !== 6) {
+      lastVerifiedCodeRef.current = null;
+      return;
+    }
+    if (loading || lastVerifiedCodeRef.current === code) return;
+    lastVerifiedCodeRef.current = code;
+    void handleVerify(code);
+  }, [code, handleVerify, loading, step]);
 
   // The second step ends in the same place the email code would have: the
   // CLI confirmation when authorizing a CLI, otherwise a session in the store.
@@ -544,7 +559,6 @@ export function LoginPage({
                       cancelPendingOtpClear();
                       if (error) setError("");
                       setCode(value);
-                      if (value.length === 6) handleVerify(value);
                     }}
                     disabled={loading}
                   >

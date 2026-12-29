@@ -77,7 +77,6 @@ interface ConfigState {
     googleClientId?: string;
     allowPrivateCliCallback?: boolean;
     workspaceCreationDisabled?: boolean;
-    verificationCodeViewerEnabled?: boolean;
     vcsIntegrationAvailable?: boolean;
   }) => void;
   setDaemonConfig: (config: {
@@ -132,7 +131,6 @@ export const configStore = createStore<ConfigState>((set) => ({
     googleClientId = "",
     allowPrivateCliCallback = false,
     workspaceCreationDisabled = false,
-    verificationCodeViewerEnabled = false,
     vcsIntegrationAvailable = false,
   }) =>
     set({

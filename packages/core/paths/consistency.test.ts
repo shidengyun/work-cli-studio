@@ -56,7 +56,6 @@ describe("global path / reserved slug consistency", () => {
     "/invite/",
     "/invitations",
     "/onboarding",
-    "/verification",
     "/auth/",
   ];
 

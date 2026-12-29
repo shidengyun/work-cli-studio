@@ -170,8 +170,6 @@
     "./billing/trial": "./billing/trial.ts",
     "./billing/queries": "./billing/queries.ts",
     "./billing/mutations": "./billing/mutations.ts",
-    "./verification-codes": "./verification-codes/index.ts",
-    "./verification-codes/queries": "./verification-codes/queries.ts",
     "./github": "./github/index.ts",
     "./github/queries": "./github/queries.ts",
     "./github/repo-ref": "./github/repo-ref.ts",

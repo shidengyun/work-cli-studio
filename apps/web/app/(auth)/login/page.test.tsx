@@ -28,7 +28,6 @@ const {
   mockIssueCliToken,
   mockListWorkspaces,
   mockListMyInvitations,
-  mockListVerificationCodes,
   mockPush,
   mockReplace,
   searchParamsState,
@@ -37,7 +36,6 @@ const {
   mockIssueCliToken: vi.fn(),
   mockListWorkspaces: vi.fn(),
   mockListMyInvitations: vi.fn(),
-  mockListVerificationCodes: vi.fn(),
   mockPush: vi.fn(),
   mockReplace: vi.fn(),
   searchParamsState: { params: new URLSearchParams() },
@@ -87,7 +85,6 @@ vi.mock("@multica/core/api", () => ({
   api: {
     listWorkspaces: mockListWorkspaces,
     listMyInvitations: mockListMyInvitations,
-    listVerificationCodes: mockListVerificationCodes,
     verifyCode: vi.fn(),
     setToken: vi.fn(),
     getMe: vi.fn().mockRejectedValue(new Error("unauthenticated")),
@@ -110,7 +107,6 @@ describe("LoginPage", () => {
     authStateRef.state.isLoading = false;
     mockListWorkspaces.mockResolvedValue([]);
     mockListMyInvitations.mockResolvedValue([]);
-    mockListVerificationCodes.mockResolvedValue({ codes: [] });
   });
 
   it.each([null, { id: "u1", email: "test@multica.ai" }])(
@@ -286,11 +282,11 @@ describe("LoginPage", () => {
     try {
       const { rerender } = render(<LoginPage />, { wrapper: createWrapper() });
       const user = userEvent.setup();
+      await user.clear(screen.getByLabelText("Email"));
       await user.type(screen.getByLabelText("Email"), "test@multica.ai");
       await user.click(screen.getByRole("button", { name: "Continue" }));
-      await screen.findByText("Check your email");
-      await user.type(screen.getByRole("textbox", { hidden: true }), "123456");
-
+      // The local sign-in code is filled in and submitted automatically; the
+      // account answers with its second step.
       await user.type(await screen.findByLabelText("Authenticator code"), "654321");
       await waitFor(() => {
         expect(authStateRef.state.completeTwoFactor).toHaveBeenCalledWith("challenge-1", {
@@ -365,6 +361,7 @@ describe("LoginPage", () => {
         authStateRef.state.user = account;
       });
       const user = userEvent.setup();
+      await user.clear(screen.getByLabelText("Email"));
       await user.type(screen.getByLabelText("Email"), account.email);
       await user.click(screen.getByRole("button", { name: "Continue" }));
       await screen.findByText("Check your email");

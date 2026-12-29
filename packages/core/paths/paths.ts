@@ -106,7 +106,6 @@ function workspaceScoped(slug: string) {
     views: () => `${ws}/views`,
     runtimes: () => `${ws}/runtimes`,
     runtimeDetail: (id: string) => `${ws}/runtimes/${encode(id)}`,
-    verificationCodes: () => `${ws}/verification-codes`,
     runtimeSettings: (machineId: string, runtimeId: string) =>
       `${ws}/runtimes/${encode(machineId)}/runtime/${encode(runtimeId)}`,
     docs: () => `${ws}/docs`,
@@ -131,7 +130,6 @@ export const paths = {
   invite: (id: string) => `/invite/${encode(id)}`,
   invitations: () => "/invitations",
   onboarding: () => "/onboarding",
-  verificationCodes: () => "/verification",
   authCallback: () => "/auth/callback",
   root: () => "/",
 };
@@ -148,7 +146,6 @@ const GLOBAL_PREFIXES = [
   "/invite/",
   "/invitations",
   "/onboarding",
-  "/verification",
   "/auth/",
   "/logout",
   "/signup",

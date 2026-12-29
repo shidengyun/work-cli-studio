@@ -33,8 +33,6 @@ interface DashboardLayoutProps {
   extra?: ReactNode;
   /** Loading indicator */
   loadingIndicator?: ReactNode;
-  /** Optional override for the verification-code viewer nav destination. */
-  verificationCodesHref?: string;
 }
 
 /**
@@ -165,7 +163,6 @@ export function DashboardLayout({
   children,
   extra,
   loadingIndicator,
-  verificationCodesHref,
 }: DashboardLayoutProps) {
   return (
     <>

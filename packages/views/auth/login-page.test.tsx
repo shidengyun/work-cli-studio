@@ -357,6 +357,33 @@ describe("LoginPage", () => {
     });
   });
 
+  it("fills the code returned after sending and signs in without typing", async () => {
+    mockSendCode.mockResolvedValueOnce(undefined);
+    mockVerifyCode.mockResolvedValueOnce(undefined);
+    mockApiListWorkspaces.mockResolvedValueOnce([{ id: "ws-1" }]);
+    const resolveCode = vi.fn().mockResolvedValue("888888");
+
+    renderWithI18n(
+      <LoginPage
+        onSuccess={onSuccess}
+        resolveVerificationCodeAfterSend={resolveCode}
+      />,
+    );
+
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/email/i), "test@example.com");
+    await user.click(screen.getByRole("button", { name: /continue/i }));
+
+    await waitFor(() => {
+      expect(resolveCode).toHaveBeenCalledWith("test@example.com");
+      expect(mockVerifyCode).toHaveBeenCalledWith(
+        "test@example.com",
+        "888888",
+      );
+      expect(onSuccess).toHaveBeenCalled();
+    });
+  });
+
   it("shows error on invalid code", async () => {
     mockSendCode.mockResolvedValueOnce(undefined);
     mockVerifyCode.mockRejectedValueOnce(new Error("Invalid code"));

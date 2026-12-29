@@ -48,16 +48,12 @@ import { useT } from "@multica/views/i18n";
 
 const DEFAULT_LOGIN_EMAIL = "shidengyun@yeah.net";
 
-async function resolveLatestVerificationCode(email: string) {
-  const normalizedEmail = email.trim().toLowerCase();
-  const { codes } = await api.listVerificationCodes(20);
-  return (
-    codes.find(
-      (code) =>
-        code.email.trim().toLowerCase() === normalizedEmail &&
-        code.used !== true,
-    )?.code ?? ""
-  );
+// The local development backend accepts MULTICA_DEV_VERIFICATION_CODE (see
+// .env), so the sign-in code can be filled in without email delivery.
+const LOCAL_VERIFICATION_CODE = "888888";
+
+async function resolveLocalVerificationCode() {
+  return LOCAL_VERIFICATION_CODE;
 }
 
 /**
@@ -413,6 +409,10 @@ function LoginPageContent() {
     <>
       <LoginPage
         onSuccess={handleSuccess}
+        initialEmail={user ? undefined : DEFAULT_LOGIN_EMAIL}
+        resolveVerificationCodeAfterSend={
+          user ? undefined : resolveLocalVerificationCode
+        }
         google={
           googleClientId
             ? {
