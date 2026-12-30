@@ -21,7 +21,7 @@ multica version
 ```
 
 - **If it prints a version string** (e.g. `multica v0.x.x`): skip to **Step 3**.
-- **If command not found**: continue to **Step 2**.
+- If your shell cannot find the command, continue to **Step 2**.
 
 ---
 
